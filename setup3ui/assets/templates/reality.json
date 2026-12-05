@@ -7,7 +7,9 @@
     "encryption": "none"
   },
   "sniffing": {
-    "enabled": false
+    "enabled": true,
+    "destOverride": ["http", "tls", "quic"],
+    "routeOnly": true
   },
   "streamSettings": {
     "network": "tcp",

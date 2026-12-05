@@ -10,8 +10,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from setup3ui.deploy.managed import backup_installation, compose
-from setup3ui.panel.health import verify_https
+from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_role_state
+from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
 from setup3ui.panel.tls import _check_database_is_offline, configure_panel_tls
 
 
@@ -77,6 +77,16 @@ def _replace_database(db: Path, staged: Path) -> None:
     staged.replace(db)
 
 
+def _restore_health(
+    config: Mapping[str, Any], database: Path, paths: tuple[str, str], panel_port: int, sub_port: int,
+) -> None:
+    verify_https(config["panel_domain"], panel_port, paths[0], {200, 302, 303})
+    if database_subscription_enabled(settings(database)):
+        verify_https(config["subscription_domain"], sub_port, paths[1] + "setup-check-missing", {404})
+    else:
+        verify_subscriptions_disabled(config["subscription_port"])
+
+
 def restore_panel(directory: Path, config: Mapping[str, Any], source: Path) -> Path:
     """Replace the local database and roll back if the new panel fails."""
     db = directory / "db" / "x-ui.db"
@@ -110,8 +120,8 @@ def restore_panel(directory: Path, config: Mapping[str, Any], source: Path) -> P
             _replace_database(db, staged)
             replaced = True
             compose(directory, "up", "-d", "--no-deps", "panel")
-            verify_https(config["panel_domain"], panel_port, paths[0], {200, 302, 303})
-            verify_https(config["subscription_domain"], sub_port, paths[1] + "setup-check-missing", {404})
+            _restore_health(config, db, paths, panel_port, sub_port)
+            (directory / ROLE_STATE_FILE).unlink(missing_ok=True)
         except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
             try:
                 if replaced and backup is not None:
@@ -120,10 +130,11 @@ def restore_panel(directory: Path, config: Mapping[str, Any], source: Path) -> P
                     original = Path(stage) / "previous.db"
                     stage_database(backup, original)
                     _replace_database(db, original)
+                    restore_role_state(directory, backup)
                 if was_running:
                     compose(directory, "up", "-d", "--no-deps", "panel")
                 if was_running and paths:
-                    verify_https(config["panel_domain"], panel_port, paths[0], {200, 302, 303})
+                    _restore_health(config, db, paths, panel_port, sub_port)
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 location = backup / "x-ui.db" if backup else db
                 raise ValueError(f"Rollback failed. Previous database: {location}.") from exc

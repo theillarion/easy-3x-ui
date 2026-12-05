@@ -1,8 +1,11 @@
 """Check command dispatch while isolating host and deployment side effects."""
 
 import json
+import sqlite3
+import shutil
 from contextlib import (
     ExitStack,
+    closing,
     nullcontext,
     redirect_stderr,
     redirect_stdout,
@@ -13,6 +16,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+from setup3ui import ASSETS, cli
 from setup3ui.cli import main
 
 
@@ -88,6 +92,44 @@ class CliDispatchTests(TestCase):
                 self.run_command("render-caddy", "--config", str(self.config))
         scan.assert_not_called()
         self.assertIn("resolved REALITY SNI", self.stderr.getvalue())
+
+    def test_missing_transit_exits_precedes_yaml_sni_and_deployment(self) -> None:
+        directory = self.directory / "new"
+        self.config.write_text(
+            f"role: transit\ninstall_dir: {directory}\ndomain: example.org\nemail: fixture@example.org\n"
+            "reality_sni_auto: true\nreality_sni: [sni.example.net]\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("setup3ui.host.reality.resolve_sni") as resolve,
+            patch("setup3ui.deploy.managed.operation_lock") as lock,
+            patch("setup3ui.deploy.install.install") as install,
+            self.assertRaises(SystemExit) as failure,
+        ):
+            self.run_command("install", "--config", str(self.config))
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn("Transit requires outbound files", self.stderr.getvalue())
+        resolve.assert_not_called()
+        lock.assert_not_called()
+        install.assert_not_called()
+        self.assertFalse(directory.exists())
+
+    def test_install_from_transit_backup_does_not_require_activation_inputs(self) -> None:
+        directory = self.directory / "new"
+        source = self.directory / "backup.db"
+        self.config.write_text(
+            f"role: transit\ninstall_dir: {directory}\ndomain: example.org\nemail: fixture@example.org\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("setup3ui.cli.backup_defaults", return_value={}),
+            patch("setup3ui.deploy.install.install") as install,
+            patch("setup3ui.cli._check_role_files") as check_files,
+        ):
+            self.run_command("install", "--from", str(source), "--config", str(self.config))
+        check_files.assert_not_called()
+        self.assertEqual(install.call_args.kwargs["source"], source)
+        self.assertEqual(install.call_args.args[0]["transit"]["outbound_files"], [])
 
     def test_no_confirmation_leaves_data_and_token_alone(self) -> None:
         selectors = (
@@ -173,3 +215,95 @@ class CliDispatchTests(TestCase):
                 self.run_command("test", "--config", str(self.config))
         self.assertEqual(error.exception.code, 1)
         self.assertIn("test error", self.stderr.getvalue())
+
+    def test_restore_interactive_uses_sorted_snapshots_and_destructive_confirmation(self) -> None:
+        backups = self.directory / "backups"
+        snapshot = backups / "2026-11-29" / "x-ui.db"
+        snapshot.parent.mkdir(parents=True)
+        snapshot.touch()
+        legacy = backups / "x-ui-2026-11-27.db"
+        legacy.touch()
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=["3", "1", "n", "2", "yes"]),
+            patch("setup3ui.panel.restore.restore_panel", return_value=snapshot.parent) as restore,
+        ):
+            with self.assertRaises(SystemExit):
+                self.run_command("restore")
+            self.assertIn("Choose a backup number", self.stderr.getvalue())
+            self.run_command("restore")
+            restore.assert_not_called()
+            self.assertIn("Restore cancelled.", self.stdout.getvalue())
+            self.run_command("restore")
+        self.assertEqual(restore.call_args.args[::2], (self.directory, legacy))
+        self.assertIn(f"1. {snapshot}", self.stdout.getvalue())
+        self.assertIn(f"2. {legacy}", self.stdout.getvalue())
+
+    def test_backup_defaults_use_db_for_endpoints_and_omit_credentials(self) -> None:
+        bundled = self.directory / "backup"
+        bundled.mkdir()
+        db_path = bundled / "x-ui.db"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            db.executemany("INSERT INTO settings VALUES (?, ?)", [
+                ("webListen", "127.0.0.1"), ("webDomain", "master.backup.example.org"),
+                ("webPort", "5999"), ("subDomain", "bad domain"), ("subPort", "65536"),
+            ])
+        self.assertEqual(cli.backup_defaults(db_path), {
+            "https": "caddy", "panel_domain": "master.backup.example.org", "panel_port": 5999,
+        })
+        (bundled / "config.yml").write_text(
+            f"domain: backup.example.org\nemail: ops@example.org\ninstall_dir: {bundled}\n"
+            "https: certbot\nadmin_username: fixture\nadmin_password: fixture-password\ndocker_user: runner\n",
+        )
+        config = cli.backup_defaults(bundled)
+        self.assertEqual(config["https"], "certbot")
+        self.assertEqual(config["panel_domain"], "master.backup.example.org")
+        self.assertEqual(config["subscription_port"], 2096)
+        self.assertFalse({"install_dir", "admin_username", "admin_password", "docker_user"} & config.keys())
+
+    def test_restore_yaml_rejects_relative_install_dir_and_sni_before_mutation(self) -> None:
+        for extra, error in (
+            ("install_dir: relative\n", "install_dir must be an absolute path."),
+            ("reality_sni_auto: true\n", "Run REALITY SNI selection separately"),
+        ):
+            job = self.directory / "restore.yml"
+            job.write_text("action: restore\nconfirm: true\n" + extra)
+            with self.subTest(extra=extra), patch("setup3ui.cli.restore") as restore, self.assertRaises(SystemExit):
+                main(["--config", str(job)])
+            self.assertIn(error, self.stderr.getvalue())
+            restore.assert_not_called()
+
+    def test_live_render_reuses_saved_transit_tag_and_includes_gui_inbounds(self) -> None:
+        for name in ("roles", "presets"):
+            shutil.copytree(ASSETS / name, self.directory / name)
+        base_config = (
+            f"role: transit\ninstall_dir: {self.directory}\ndomain: example.org\nemail: fixture@example.org\n"
+            "direct_xhttp: false\ntransit: {allow_pending_exits: true}\n"
+        )
+        self.config.write_text(base_config + "reality_tag: existing-custom\n")
+        incoming = self.directory / "incoming.yml"
+        incoming.write_text(base_config)
+        db_path = self.directory / "db" / "x-ui.db"
+        db_path.parent.mkdir()
+        sniffing = json.dumps({"enabled": True, "destOverride": ["http", "tls", "quic"]})
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            template = json.loads((ASSETS / "xray-default.json").read_text())
+            template["routing"]["domainStrategy"] = "IPOnDemand"
+            db.execute("INSERT INTO settings VALUES (?, ?)", ("xrayTemplateConfig", json.dumps(template)))
+            db.execute("CREATE TABLE inbounds (tag TEXT, enable INTEGER, sniffing TEXT, node_id INTEGER, protocol TEXT)")
+            db.executemany("INSERT INTO inbounds VALUES (?, ?, ?, ?, ?)", [
+                ("existing-custom", 1, sniffing, None, "vless"),
+                ("gui-client", 1, sniffing, None, "vless"),
+                ("disabled", 0, "", None, "vless"),
+                ("remote", 1, "", 1, "vless"),
+                ("api", 1, "", None, "tunnel"),
+            ])
+        original = db_path.read_bytes()
+        self.run_command("render", "--config", str(incoming))
+        rules = json.loads(self.stdout.getvalue())["routing"]["rules"]
+        self.assertEqual(rules[1]["inboundTag"], ["existing-custom", "gui-client"])
+        self.assertEqual(rules[1]["outboundTag"], "blocked")
+        self.assertEqual(db_path.read_bytes(), original)
+        self.assertFalse((self.directory / "role-state.json").exists())

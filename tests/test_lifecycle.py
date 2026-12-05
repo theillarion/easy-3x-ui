@@ -132,7 +132,7 @@ class LifecycleTests(TestCase):
             self.db.write_bytes(b"fresh database")
             return "fake-token"
 
-        self.health.side_effect = ValueError("panel is unhealthy")
+        self.health.side_effect = [ValueError("panel is unhealthy"), None]
         with (
             patch.object(
                 lifecycle, "initialize_database", side_effect=initialize

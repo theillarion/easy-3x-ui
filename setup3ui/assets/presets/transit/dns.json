@@ -1,0 +1,25 @@
+{
+  "servers": [
+    {
+      "address": "8.8.8.8",
+      "domains": ["ext:geosite_RU.dat:ru-blocked"],
+      "tag": "transit-dns-proxy",
+      "skipFallback": true,
+      "finalQuery": true
+    },
+    {
+      "address": "77.88.8.8",
+      "domains": [
+        "ext:geosite_RU.dat:ru-available-only-inside",
+        "geosite:category-ru"
+      ],
+      "tag": "transit-dns-direct",
+      "skipFallback": true,
+      "finalQuery": true
+    },
+    {
+      "address": "8.8.8.8",
+      "tag": "transit-dns-proxy"
+    }
+  ]
+}

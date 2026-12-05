@@ -1,0 +1,452 @@
+"""Prepare, apply and verify role changes through the local panel."""
+
+import json
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from setup3ui import ASSETS
+from setup3ui.deploy.managed import compose
+from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
+from setup3ui.panel.health import database_subscription_enabled, verify_https
+from setup3ui.panel.restore import settings
+from setup3ui.panel.role_state import RolePlan, plan_role, read_role_state, setting_matches, write_role_state
+from setup3ui.panel.inbounds import configured_inbound_tags, verify_transit_inbounds
+from setup3ui.panel.roles import (
+    MASK, ROLE_STRATEGIES, SYSTEM_RULES, TRANSIT_BLOCK_TAG, XRAY_REVISION_PREFIX, RoleInputs, _json_file, _json_object,
+)
+
+XRAY_READ = "panel/api/xray/"
+XRAY_UPDATE = "panel/api/xray/update"
+SETTING_READ = "panel/api/setting/all"
+SETTING_UPDATE = "panel/api/setting/update"
+XRAY_RESTART = "panel/api/server/restartXrayService"
+DEFAULT_TEST_URL = "https://www.google.com/generate_204"
+
+
+@dataclass
+class RoleUpdate:
+    """A validated plan and the live values it will replace."""
+
+    plan: RolePlan
+    current_template: dict[str, Any]
+    current_settings: dict[str, Any]
+    outbound_test_url: str
+    previous: dict[str, Any]
+
+    @property
+    def changes_xray(self) -> bool:
+        return self.current_template != self.plan.template
+
+    @property
+    def changes_settings(self) -> bool:
+        return not _settings_match(self.current_settings, self.plan.settings)
+
+
+def _object(value: object, label: str) -> dict[str, Any]:
+    if isinstance(value, str):
+        return _json_object(value, label)
+    if not isinstance(value, dict):
+        raise ValueError(f"3x-ui did not return {label}.")
+    return value
+
+
+def _local_template(rows: Mapping[str, str]) -> tuple[dict[str, Any], bool]:
+    raw = rows.get("xrayTemplateConfig")
+    if not raw:
+        return _json_file(ASSETS / "xray-default.json", "the stock Xray template"), False
+    template = _json_object(raw, "the saved Xray template")
+    wrapped = False
+    for _ in range(8):
+        if "xraySetting" not in template or {"inbounds", "outbounds", "api"} & template.keys():
+            return template, wrapped
+        template = _object(template["xraySetting"], "the saved Xray template")
+        wrapped = True
+    raise ValueError("The saved Xray template has too many wrappers.")
+
+
+def _xray_from_api(api: PanelAPI) -> tuple[dict[str, Any], str, list[str]]:
+    data = _object(api.call(XRAY_READ, {}, sensitive=True), "Xray settings")
+    template = _object(data.get("xraySetting"), "the Xray template")
+    url = data.get("outboundTestUrl")
+    if not isinstance(url, str) or not url:
+        raise ValueError("3x-ui did not return the outbound test URL.")
+    tags = data.get("subscriptionOutboundTags", [])
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError("3x-ui returned invalid subscription outbound tags.")
+    return template, url, tags
+
+
+def _cached_runtime_tags(database: Path, *, prepended_only: bool = False) -> list[str]:
+    # The API computes these from enabled subscriptions. Offline previews use their local cache.
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(outbound_subscriptions)")}
+            required = {"enabled", "last_fetched_outbounds"}
+            if prepended_only:
+                required.add("prepend")
+            if not required <= columns:
+                return []
+            query = "SELECT last_fetched_outbounds FROM outbound_subscriptions WHERE enabled = 1"
+            caches = db.execute(query + (" AND prepend = 1" if prepended_only else "")).fetchall()
+    except sqlite3.Error:
+        raise ValueError("Could not read cached subscription outbound tags.") from None
+    tags = []
+    for (cache,) in caches:
+        if not cache:
+            continue
+        try:
+            outbounds = json.loads(cache)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(outbounds, list):
+            tags.extend(
+                item["tag"] for item in outbounds
+                if isinstance(item, dict) and isinstance(item.get("tag"), str) and item["tag"]
+            )
+    return tags
+
+
+def _check_runtime_order(database: Path, role: str, tags: Sequence[str]) -> None:
+    if role == "exit" and tags and set(tags).intersection(_cached_runtime_tags(database, prepended_only=True)):
+        raise ValueError("The exit role requires direct as the first runtime Xray outbound. Disable subscription prepend.")
+
+
+def _local_transit_tags(database: Path, config: Mapping[str, Any]) -> list[str]:
+    tags = configured_inbound_tags(config)
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        try:
+            records = [
+                {"tag": tag, "enable": bool(enabled), "sniffing": sniffing, "nodeId": node_id, "protocol": protocol}
+                for tag, enabled, sniffing, node_id, protocol in db.execute(
+                    "SELECT tag, enable, sniffing, node_id, protocol FROM inbounds"
+                )
+            ]
+        except sqlite3.Error:
+            raise ValueError("Could not read the configured transit inbounds.") from None
+    return verify_transit_inbounds(records, tags)
+
+
+def _read_all_settings(api: PanelAPI) -> dict[str, Any]:
+    return _object(api.call(SETTING_READ, {}, sensitive=True), "panel settings")
+
+
+def _settings_match(observed: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    return all(key in observed and setting_matches(key, observed[key], value) for key, value in expected.items())
+
+
+def _db_subscription_values(rows: Mapping[str, str]) -> dict[str, Any]:
+    return {
+        "subEnable": database_subscription_enabled(rows),
+        "subJsonEnable": rows.get("subJsonEnable", "false") == "true",
+        "subJsonRoutingRules": rows.get("subJsonRoutingRules", ""),
+        "subJsonDns": rows.get("subJsonDns", ""),
+        "subDomain": rows.get("subDomain", ""),
+        "subJsonURI": rows.get("subJsonURI", ""),
+        "subJsonPath": rows.get("subJsonPath", "/json/"),
+    }
+
+
+def check_xray(directory: Path, template: Mapping[str, Any]) -> None:
+    """Validate the proposed template with the panel's actual Xray and geodata."""
+    script = (
+        "test -f /app/bin/geosite_RU.dat && test -f /app/bin/geoip_RU.dat || exit 68; "
+        "set -- /app/bin/xray-linux-*; test \"$#\" = 1 && test -x \"$1\" || exit 69; "
+        "export XRAY_LOCATION_ASSET=/app/bin; exec \"$1\" run -test -config stdin:"
+    )
+    try:
+        compose(
+            directory, "exec", "-T", "panel", "/bin/sh", "-ec", script,
+            input_text=json.dumps(template, ensure_ascii=False), capture=True, timeout=30,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 68:
+            raise ValueError("Missing 3x-ui RU geodata. Run x-ui update-all-geofiles.") from None
+        if exc.returncode == 69:
+            raise ValueError("Could not find the Xray binary in the running panel.") from None
+        raise ValueError("Xray rejected the proposed template. Check its rules, outbounds and geodata categories.") from None
+    except subprocess.TimeoutExpired:
+        raise ValueError("Timed out while validating the Xray template.") from None
+
+
+XRAY_RUNTIME_TIMEOUT = 12.0
+
+
+def _revision_rule(tag: str) -> dict[str, Any]:
+    return {"type": "field", "ruleTag": tag, "inboundTag": [tag], "outboundTag": "blocked"}
+
+
+def _without_xray_revision(template: dict[str, Any]) -> dict[str, Any]:
+    routing = template.get("routing")
+    if not isinstance(routing, dict) or not isinstance(routing.get("rules"), list):
+        return template
+    rules = []
+    for rule in routing["rules"]:
+        tag = rule.get("ruleTag") if isinstance(rule, dict) else None
+        if isinstance(tag, str) and tag.startswith(XRAY_REVISION_PREFIX) and rule == _revision_rule(tag):
+            continue
+        rules.append(rule)
+    return template | {"routing": routing | {"rules": rules}}
+
+
+def revise_xray_template(current: dict[str, Any], desired: dict[str, Any]) -> dict[str, Any]:
+    """Give a changed template a rule tag that only a core loading it can report."""
+    revised = _without_xray_revision(desired)
+    if _without_xray_revision(current) == revised:
+        return current
+    # No listener uses this unique inbound tag, so this rule never handles client traffic.
+    marker = _revision_rule(XRAY_REVISION_PREFIX + secrets.token_hex(16))
+    rules = revised["routing"]["rules"]
+    # Keep the system rules first and any final client rule last.
+    system_count = len(SYSTEM_RULES)
+    if len(rules) > 1 and rules[1].get("ruleTag") == TRANSIT_BLOCK_TAG:
+        system_count += 1
+    position = len(rules)
+    if len(rules) > system_count:
+        position -= 1
+    rules.insert(position, marker)
+    return revised
+
+
+def _runtime_rules(template: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in rule.items() if key not in {"comment", "enabled"}}
+        for rule in template["routing"]["rules"]
+        if rule.get("enabled") is not False or rule.get("outboundTag") == "api"
+    ]
+
+
+def _runtime_matches(
+    template: Mapping[str, Any], actual: Mapping[str, Any], reported: Mapping[str, Any], *, role: str,
+) -> bool:
+    expected_rules = _runtime_rules(template)
+    running_rules = _runtime_rules(actual)
+    # 3x-ui can prepend its internal egress bridge rules and inject subscription outbounds.
+    if expected_rules and running_rules[-len(expected_rules):] != expected_rules:
+        return False
+    sections = ("dns", "observatory", "burstObservatory")
+    if any(actual.get(key) != template.get(key) for key in sections):
+        return False
+    runtime_routing = {key: value for key, value in actual["routing"].items() if key != "rules"}
+    expected_routing = {key: value for key, value in template["routing"].items() if key != "rules"}
+    if runtime_routing != expected_routing:
+        return False
+    live = [(rule.get("ruleTag", ""), rule.get("tag", "")) for rule in reported.get("rules", [])]
+    configured = [(rule.get("ruleTag", ""), rule.get("outboundTag", "")) for rule in running_rules]
+    # The unique revision tag proves the running core loaded this write, even for DNS-only changes.
+    if live != configured:
+        return False
+    running_outbounds = actual["outbounds"]
+    if role == "exit" and (not running_outbounds or running_outbounds[0].get("tag") != "direct"):
+        return False
+    if role == "transit":
+        desired_by_tag = {item["tag"]: item for item in template["outbounds"] if item.get("tag")}
+        actual_by_tag = {item["tag"]: item for item in running_outbounds if item.get("tag")}
+        observatory = template.get("observatory") or {}
+        return all(
+            actual_by_tag.get(tag) == desired_by_tag[tag]
+            for tag in observatory.get("subjectSelector", ()) if tag in desired_by_tag
+        )
+    return True
+
+
+def verify_running_xray(directory: Path, template: Mapping[str, Any], *, role: str) -> None:
+    """Confirm both the launched config and routing rules reported by the running core."""
+    deadline = time.monotonic() + XRAY_RUNTIME_TIMEOUT
+    while True:
+        try:
+            raw = compose(
+                directory, "exec", "-T", "panel", "cat", "/app/bin/config.json", capture=True, timeout=3,
+            ).stdout
+            runtime = _json_object(raw, "the running Xray configuration")
+            api_port, = (item["port"] for item in runtime["inbounds"] if item.get("tag") == "api")
+            if type(api_port) is not int or not 1 <= api_port <= 65535:
+                raise ValueError("Invalid local Xray API port.")
+            raw_routes = compose(
+                directory, "exec", "-T", "panel", "/bin/sh", "-ec",
+                'server="$1"; set -- /app/bin/xray-linux-*; exec "$1" api lsrules --server="$server" --timeout=2',
+                "sh", f"127.0.0.1:{api_port}", capture=True, timeout=3,
+            ).stdout
+            if _runtime_matches(template, runtime, _json_object(raw_routes, "Xray routing rules"), role=role):
+                return
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError("The running Xray configuration does not match the expected role configuration.")
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+
+
+def verify_restored_xray(directory: Path, role: str) -> None:
+    """Verify the restored persisted template against Xray without logging in to the panel."""
+    template, _ = _local_template(settings(directory / "db" / "x-ui.db"))
+    # A snapshot may intentionally contain the pre-role outbound order.
+    verify_running_xray(directory, template, role="transit" if role == "transit" else "none")
+
+
+def prepare_role(
+    directory: Path,
+    config: Mapping[str, Any],
+    inputs: RoleInputs,
+    api: PanelAPI,
+    *,
+    fresh: bool = False,
+    force: bool = False,
+    client_tags: Sequence[str] = (),
+) -> RoleUpdate:
+    """Read the live state and compile the proposed template before any write."""
+    database = directory / "db" / "x-ui.db"
+    rows = settings(database)
+    template, wrapped = _local_template(rows)
+    url = rows.get("xrayOutboundTestUrl") or DEFAULT_TEST_URL
+    runtime_outbound_tags = []
+    if config["role"] in ROLE_STRATEGIES:
+        if wrapped:
+            runtime_outbound_tags = _cached_runtime_tags(database)
+        else:
+            template, url, runtime_outbound_tags = _xray_from_api(api)
+        _check_runtime_order(database, config["role"], runtime_outbound_tags)
+    all_settings = _read_all_settings(api)
+    required = inputs.subscription.keys() | {"subEnable"}
+    if not required <= all_settings.keys():
+        raise ValueError("3x-ui did not return all required subscription settings.")
+    previous = {} if fresh else read_role_state(directory, config["role"])
+    plan = plan_role(
+        config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
+        all_settings, previous, fresh=fresh, force=force, client_tags=client_tags,
+        runtime_outbound_tags=runtime_outbound_tags,
+    )
+    if config["role"] in ROLE_STRATEGIES:
+        plan = replace(plan, template=revise_xray_template(template, plan.template))
+    prepared = RoleUpdate(plan, template, all_settings, url, previous)
+    if prepared.changes_xray:
+        check_xray(directory, plan.template)
+    return prepared
+
+
+def _write_confirmed(
+    write: Callable[[], object], confirmed: Callable[[], bool], label: str,
+    *, before_write: Callable[[], None] | None = None,
+) -> None:
+    if before_write is not None:
+        before_write()
+    try:
+        write()
+    except (PanelResponseUnavailable, TimeoutError, ConnectionError):
+        if not confirmed():
+            raise ValueError(f"The panel did not confirm the {label} write.") from None
+    else:
+        if not confirmed():
+            raise ValueError(f"3x-ui did not retain the requested {label}.")
+
+
+def write_xray(
+    api: PanelAPI, current: Mapping[str, Any], desired: Mapping[str, Any], outbound_test_url: str,
+    *, before_write: Callable[[], None] | None = None,
+) -> None:
+    """Persist an Xray template and confirm the result through the local API."""
+    if current == desired:
+        return
+    form = {
+        "xraySetting": json.dumps(desired, ensure_ascii=False),
+        "outboundTestUrl": outbound_test_url,
+    }
+    _write_confirmed(
+        lambda: api.call(XRAY_UPDATE, form, form=True, sensitive=True, write=True),
+        lambda: _xray_from_api(api)[:2] == (desired, outbound_test_url),
+        "Xray template",
+        before_write=before_write,
+    )
+    try:
+        api.call(XRAY_RESTART, {}, sensitive=True, write=True)
+    except (PanelResponseUnavailable, TimeoutError, ConnectionError):
+        # The final live verification establishes whether an ambiguous restart took effect.
+        pass
+
+
+def write_role(
+    directory: Path, api: PanelAPI, update: RoleUpdate,
+    *, before_write: Callable[[], None] | None = None,
+) -> None:
+    """Write and confirm changed objects, restarting services that read them on startup."""
+    write_xray(api, update.current_template, update.plan.template, update.outbound_test_url, before_write=before_write)
+    if update.changes_settings:
+        form = update.current_settings | update.plan.settings
+        # The browser view has presence flags, while the update endpoint accepts AllSetting itself.
+        form = {key: value for key, value in form.items() if not (key.startswith("has") and key[3:4].isupper())}
+        _write_confirmed(
+            lambda: api.call(SETTING_UPDATE, form, sensitive=True, write=True),
+            lambda: _settings_match(_read_all_settings(api), update.plan.settings),
+            "subscription settings",
+            before_write=before_write,
+        )
+        compose(directory, "restart", "panel")
+
+
+def finish_role(directory: Path, config: Mapping[str, Any], update: RoleUpdate) -> None:
+    """Verify persisted settings and record ownership after service health checks."""
+    check_json = config["role"] == "panel" and update.plan.settings["subEnable"] and update.plan.settings["subJsonEnable"]
+    if update.changes_settings or check_json:
+        rows = settings(directory / "db" / "x-ui.db")
+        if not _settings_match(_db_subscription_values(rows), update.plan.settings):
+            raise ValueError("3x-ui subscription settings differ after restarting the panel.")
+    if check_json:
+        path = rows.get("subJsonPath") or "/json/"
+        if not re.fullmatch(r"/[A-Za-z0-9_~/.-]*/", path) or {".", ".."} & set(path.split("/")):
+            raise ValueError("The panel has an invalid JSON subscription path.")
+        port = 443 if config["https"] == "caddy" else config["subscription_port"]
+        verify_https(
+            config["subscription_domain"], port, path + "setup-check-" + secrets.token_hex(12),
+            {404}, header=("Cache-Control", "no-store"),
+        )
+    if config["role"] != "none":
+        verify_running_xray(directory, update.plan.template, role=config["role"])
+    if update.plan.state != update.previous:
+        write_role_state(directory, update.plan.state)
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            normalized = key.lower()
+            if normalized in {"id", "email", "headers", "webhook", "users", "clients", "pass"} or any(
+                word in normalized for word in ("password", "token", "privatekey", "secret")
+            ):
+                result[key] = MASK
+            else:
+                result[key] = _redact(item)
+        return result
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
+
+
+def render_live_role(
+    directory: Path, config: Mapping[str, Any], inputs: RoleInputs, *, force: bool = False,
+) -> dict[str, Any]:
+    """Read the installed configuration without invoking the panel's reparative Xray endpoint."""
+    database = directory / "db" / "x-ui.db"
+    rows = settings(database)
+    template, _ = _local_template(rows)
+    previous = read_role_state(directory, config["role"])
+    tags = _cached_runtime_tags(database) if config["role"] in ROLE_STRATEGIES else []
+    _check_runtime_order(database, config["role"], tags)
+    client_tags = _local_transit_tags(database, config) if config["role"] == "transit" else []
+    plan = plan_role(
+        config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
+        _db_subscription_values(rows), previous, force=force,
+        runtime_outbound_tags=tags, client_tags=client_tags,
+    )
+    preview = _redact(plan.template)
+    for outbound in preview.get("outbounds", []):
+        if outbound.get("tag") not in {"direct", "blocked"}:
+            for key in outbound.keys() - {"tag", "protocol"}:
+                outbound[key] = MASK
+    return preview

@@ -1,14 +1,20 @@
 """Ask for settings for an interactive installation."""
 
 import os
+import shlex
 from collections.abc import Callable, Mapping
 from itertools import count
+from pathlib import Path
 from typing import Any
 
 from setup3ui.config import (
+    DEFAULTS,
     NFTGUARD_DEFAULTS,
+    ROLES,
     _hostname,
+    merge_config,
     nftguard_allowlist,
+    role_defaults,
     scanner_subnet,
     validate_config,
     validate_docker_user,
@@ -270,65 +276,115 @@ def ask_reality_sni(config: Mapping[str, Any], *, questions: Questions | None = 
         default = name
 
 
-def _ask_nftguard(questions: Questions, defaults: Mapping[str, Any]) -> dict[str, Any]:
+def _ask_nftguard(
+    questions: Questions, defaults: Mapping[str, Any], *, use_known: bool = False,
+) -> dict[str, Any]:
     questions.section("Scanner protection")
+    known = defaults if use_known else {}
     defaults = NFTGUARD_DEFAULTS | dict(defaults)
-    enabled = questions.yes("nftguard.enabled", "Enable nftguard", defaults["enabled"])
+    enabled = known["enabled"] if "enabled" in known else questions.yes(
+        "nftguard.enabled", "Enable nftguard", defaults["enabled"],
+    )
     if not enabled:
         return {"enabled": False}
-    dry_run = questions.yes("nftguard.dry_run", "Start in dry-run mode", defaults["dry_run"])
-    if not dry_run and not questions.answered("nftguard.allow_cidrs"):
+    dry_run = known["dry_run"] if "dry_run" in known else questions.yes(
+        "nftguard.dry_run", "Start in dry-run mode", defaults["dry_run"],
+    )
+    if not dry_run and "allow_cidrs" not in known and not questions.answered("nftguard.allow_cidrs"):
         questions.show_section()
         print("Allow your management SSH address before enabling the host firewall rules.")
     return {
         "enabled": True,
         "dry_run": dry_run,
-        "enable_vk_output": questions.yes(
+        "enable_vk_output": known["enable_vk_output"] if "enable_vk_output" in known else questions.yes(
             "nftguard.enable_vk_output", "Block outgoing connections to VK, MAX and OK", defaults["enable_vk_output"],
         ),
-        "allow_cidrs": questions.value(
+        "allow_cidrs": known["allow_cidrs"] if "allow_cidrs" in known else questions.value(
             "nftguard.allow_cidrs", "IPv4 addresses/CIDRs to allow (comma-separated, '-' for none)",
             defaults["allow_cidrs"] or "-", lambda value: "" if value == "-" else nftguard_allowlist(value, 4),
         ),
-        "allow_cidrs6": questions.value(
+        "allow_cidrs6": known["allow_cidrs6"] if "allow_cidrs6" in known else questions.value(
             "nftguard.allow_cidrs6", "IPv6 addresses/CIDRs to allow (comma-separated, '-' for none)",
             defaults["allow_cidrs6"] or "-", lambda value: "" if value == "-" else nftguard_allowlist(value, 6),
         ),
     }
 
 
+def _ask_transit(questions: Questions, settings: dict[str, Any]) -> None:
+    def validate_files(value: str) -> str:
+        if any(not Path(item).is_absolute() for item in shlex.split(value)):
+            raise ValueError("Enter space-separated absolute paths to outbound JSON files.")
+        return value
+
+    if settings.get("outbound_files") or settings.get("allow_pending_exits"):
+        return
+    questions.section("Transit exits")
+    paths = questions.value(
+        "transit.outbound_files", "Outbound JSON files (absolute paths, or Enter if none)", validate=validate_files,
+    )
+    settings["outbound_files"] = shlex.split(paths)
+    if not paths:
+        settings["allow_pending_exits"] = questions.yes(
+            "transit.allow_pending_exits", "Install with client traffic blocked until exits are configured?",
+        )
+
+
 def ask_config(
     defaults: Mapping[str, Any] | None = None, *, choose_sni: bool = True, questions: Questions | None = None,
+    select_role: bool = False,
 ) -> dict[str, Any]:
     """Ask only for settings used by the selected options."""
     defaults = defaults or {}
     questions = questions or Questions()
+    role = defaults.get("role", "none")
+    if select_role:
+        questions.section("Node role")
+        role = questions.value(
+            "role", "Role (panel, transit, exit, or none)", role,
+            lambda value: _choice(value, ROLES, "Choose panel, transit, exit, or none."),
+        )
+    known = {}
+    if role != "none":
+        directory = Path(defaults.get("install_dir", DEFAULTS["install_dir"]))
+        defaults = merge_config(role_defaults(role, directory), defaults)
+        known = defaults if select_role else {}
     questions.section("HTTPS & domains")
-    https = questions.value(
+    https = known["https"] if "https" in known else questions.value(
         "https", "HTTPS with certbot or caddy", defaults.get("https", "certbot"),
         lambda value: _choice(value, ("certbot", "caddy"), "Choose certbot or caddy."),
     )
     hint = defaults.get("panel_domain", "").partition(".")[2]
-    domain = questions.value("domain", "Main domain", hint, lambda value: _hostname(value, "domain"))
-    data: dict[str, Any] = {
+    domain = known["domain"] if "domain" in known else questions.value(
+        "domain", "Main domain", hint, lambda value: _hostname(value, "domain"),
+    )
+    data = dict(defaults) if role != "none" else {}
+    if not known:
+        for field, prefix, label in (
+            ("panel_domain", "master", "Panel domain"),
+            ("subscription_domain", "gateway", "Subscription domain"),
+        ):
+            data[field] = questions.value(
+                field, label, defaults.get(field, f"{prefix}.{domain}"),
+                lambda value, field=field: _hostname(value, field),
+            )
+    data.update({
+        "role": role,
         "https": https,
         "domain": domain,
-        "panel_domain": questions.value(
-            "panel_domain", "Panel domain", defaults.get("panel_domain", f"master.{domain}"),
-            lambda value: _hostname(value, "panel_domain"),
+        "email": known["email"] if "email" in known else questions.value(
+            "email", "ACME contact email", defaults.get("email", ""), validate_email,
         ),
-        "subscription_domain": questions.value(
-            "subscription_domain", "Subscription domain", defaults.get("subscription_domain", f"gateway.{domain}"),
-            lambda value: _hostname(value, "subscription_domain"),
+        "panel_port": known["panel_port"] if "panel_port" in known else questions.port(
+            "panel_port", "Panel port", defaults.get("panel_port", 2053),
         ),
-        "email": questions.value("email", "ACME contact email", defaults.get("email", ""), validate_email),
-        "panel_port": questions.port("panel_port", "Panel port", defaults.get("panel_port", 2053)),
-        "subscription_port": questions.port(
+        "subscription_port": known["subscription_port"] if "subscription_port" in known else questions.port(
             "subscription_port", "Subscription port", defaults.get("subscription_port", 2096),
         ),
-    }
+    })
     sudo_user = os.environ.get("SUDO_USER")
-    if questions.answered("docker_user") or not sudo_user or sudo_user == "root":
+    if "docker_user" in known:
+        data["docker_user"] = known["docker_user"]
+    elif questions.answered("docker_user") or not sudo_user or sudo_user == "root":
         data["docker_user"] = questions.value(
             "docker_user", "Linux user to add to the docker group", validate=validate_docker_user,
         )
@@ -338,26 +394,28 @@ def ask_config(
         questions.draft.save()
         data["docker_user"] = sudo_user
     questions.section("Transports")
-    data["reality"] = questions.yes("reality", "Use TCP REALITY", defaults.get("reality", False))
-    data["direct_xhttp"] = questions.yes(
+    data["reality"] = known["reality"] if "reality" in known else questions.yes(
+        "reality", "Use TCP REALITY", defaults.get("reality", False),
+    )
+    data["direct_xhttp"] = known["direct_xhttp"] if "direct_xhttp" in known else questions.yes(
         "direct_xhttp", "Use direct XHTTP REALITY", defaults.get("direct_xhttp", False),
     )
     if data["reality"]:
         field = "reality_backend_port" if https == "caddy" else "reality_port"
-        data[field] = questions.port(
+        data[field] = known[field] if field in known else questions.port(
             field, "TCP REALITY backend port" if https == "caddy" else "TCP REALITY port",
             defaults.get(field, 8444 if https == "caddy" else 443),
         )
     if data["direct_xhttp"]:
-        data["direct_xhttp_port"] = questions.port(
+        data["direct_xhttp_port"] = known["direct_xhttp_port"] if "direct_xhttp_port" in known else questions.port(
             "direct_xhttp_port", "Direct XHTTP port", defaults.get("direct_xhttp_port", 8443),
         )
-        data["direct_xhttp_path"] = questions.value(
+        data["direct_xhttp_path"] = known["direct_xhttp_path"] if "direct_xhttp_path" in known else questions.value(
             "direct_xhttp_path", f"Direct XHTTP path, or generate (example {EXAMPLE})",
             defaults.get("direct_xhttp_path", "/"),
             lambda value: xhttp_path(value, "direct_xhttp_path", allow_root=True),
         )
-    if https == "caddy":
+    if https == "caddy" and "cdn" not in known:
         cdns: list[dict[str, Any]] = list(defaults.get("cdn", ()))
         while questions.yes(
             f"cdn.{len(cdns)}.add", "Add another CDN XHTTP backend" if cdns else "Add a CDN XHTTP backend",
@@ -385,7 +443,10 @@ def ask_config(
                 }
             )
         data["cdn"] = cdns
-    data["nftguard"] = _ask_nftguard(questions, defaults.get("nftguard", {}))
+    data["nftguard"] = _ask_nftguard(questions, defaults.get("nftguard", {}), use_known=bool(known))
+    if role == "transit" and select_role:
+        data["transit"] = dict(data.get("transit", {}))
+        _ask_transit(questions, data["transit"])
     for field in ("reality_sni", "reality_target"):
         if field in defaults:
             data[field] = defaults[field]

@@ -57,6 +57,7 @@ def configure_panel_tls(
     tls_at_panel: bool = True,
     restore_paths: tuple[str, str] | None = None,
     staged_database: Path | None = None,
+    subscription_enabled: bool | None = True,
 ) -> tuple[str, str, Path | None]:
     """Set panel and subscription HTTPS on disk and return the public URLs."""
     if os.geteuid() != 0:
@@ -85,8 +86,9 @@ def configure_panel_tls(
         "subPort": str(subscription_port),
         "subCertFile": chain,
         "subKeyFile": key,
-        "subEnable": "true",
     }
+    if subscription_enabled is not None and restore_paths is None:
+        settings["subEnable"] = str(subscription_enabled).lower()
     if fresh or restore_paths or not tls_at_panel:
         settings.update(webListen=listen, subListen=listen)
     backup = None
@@ -107,8 +109,6 @@ def configure_panel_tls(
             web_url = f"https://{web_authority}{web_path}"
             sub_url = f"https://{sub_authority}{sub_path}"
             settings.update(webBasePath=web_path, subPath=sub_path, subURI=sub_url)
-            if restore_paths and "subJsonURI" in existing:
-                settings["subJsonURI"] = ""
             if fresh and restore_paths is None:
                 settings["panelGuid"] = existing.get("panelGuid") or str(uuid4())
                 template_text = existing.get("xrayTemplateConfig") or (ASSETS / "xray-default.json").read_text()

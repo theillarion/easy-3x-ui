@@ -6,6 +6,11 @@ import socket
 import ssl
 from http.cookies import SimpleCookie
 from typing import Any
+from urllib.parse import urlencode
+
+
+class PanelResponseUnavailable(ValueError):
+    """The panel did not return a response that establishes the request outcome."""
 
 
 class _LoopbackHTTPS(http.client.HTTPSConnection):
@@ -29,32 +34,55 @@ class PanelAPI:
         self.cookies: SimpleCookie = SimpleCookie()
         self.headers = {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
 
-    def call(self, endpoint: str, body: dict[str, Any] | None = None) -> object:
+    def call(
+        self, endpoint: str, body: dict[str, Any] | None = None, *,
+        form: bool = False, sensitive: bool = False, write: bool = False,
+    ) -> object:
         headers = self.headers.copy()
         if self.cookies:
             headers["Cookie"] = "; ".join(cookie.OutputString(attrs=[]) for cookie in self.cookies.values())
         data: bytes | None = None
         if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
+            if form:
+                data = urlencode(body).encode()
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                data = json.dumps(body).encode()
+                headers["Content-Type"] = "application/json"
         try:
             self.connection.request("GET" if body is None else "POST", self.path + endpoint, data, headers)
             response = self.connection.getresponse()
             with response:
                 result = response.read()
                 if response.status != 200:
+                    if write and body is not None and response.status >= 500:
+                        try:
+                            failure = json.loads(result)
+                        except (ValueError, RecursionError):
+                            failure = None
+                        if not isinstance(failure, dict) or failure.get("success") is not False:
+                            raise PanelResponseUnavailable(f"3x-ui API {endpoint} returned HTTP {response.status}.")
                     raise ValueError(f"3x-ui API {endpoint} returned HTTP {response.status}.")
                 for key, value in response.getheaders():
                     if key.lower() == "set-cookie":
                         self.cookies.load(value)
-            message = json.loads(result)
+            try:
+                message = json.loads(result)
+            except UnicodeDecodeError:
+                if write and body is not None:
+                    raise PanelResponseUnavailable(f"Could not decode the 3x-ui response for {endpoint}.") from None
+                raise
+            if write and body is not None and (not isinstance(message, dict) or type(message.get("success")) is not bool):
+                raise PanelResponseUnavailable(f"3x-ui returned an invalid write response for {endpoint}.")
             if not isinstance(message, dict) or message.get("success") is not True:
-                raise ValueError(
-                    f"3x-ui rejected {endpoint}: {message.get('msg', 'unknown error') if isinstance(message, dict) else 'unknown error'}"
-                )
+                if sensitive:
+                    raise ValueError(f"3x-ui rejected {endpoint}.")
+                detail = message.get("msg", "unknown error") if isinstance(message, dict) else "unknown error"
+                raise ValueError(f"3x-ui rejected {endpoint}: {detail}")
             return message.get("obj")
-        except (http.client.HTTPException, json.JSONDecodeError) as exc:
-            raise ValueError(f"Could not read the 3x-ui response for {endpoint}.") from exc
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, RecursionError):
+            # An unreadable reply leaves an already sent write undecided; callers read the state back.
+            raise PanelResponseUnavailable(f"Could not read the 3x-ui response for {endpoint}.") from None
         finally:
             self.connection.close()
 

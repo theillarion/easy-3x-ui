@@ -1,0 +1,14 @@
+https: caddy
+panel_port: 2053
+subscription_port: 2096
+reality: true
+reality_backend_port: 8444
+direct_xhttp: true
+direct_xhttp_port: 8443
+cdn: []
+subscription_enabled: true
+routing_file: presets/exit/routing.json
+dns_file: presets/exit/dns.json
+nftguard:
+  enabled: true
+  enable_vk_output: true

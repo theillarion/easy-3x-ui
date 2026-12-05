@@ -12,16 +12,20 @@ from typing import Any
 from setup3ui.certificates.acme import certificate_lock
 from setup3ui.certificates.renewal import UNIT, UNIT_DIR
 from setup3ui.deploy.caddy import prepare_caddy_image
-from setup3ui.deploy.managed import backup_installation, compose
+from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_role_state
 from setup3ui.deploy.nftguard import STATE_DIRECTORY, remove_table
+from setup3ui.deploy.role_apply import finish_role, prepare_role, verify_restored_xray, write_role
+from setup3ui.deploy.transit import apply_transit, prepare_transit
 from setup3ui.host.commands import run
 from setup3ui.host.docker import docker
 from setup3ui.host.files import atomic_write
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.bootstrap import credentials, initialize_database
-from setup3ui.panel.health import verify_https
+from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
 from setup3ui.panel.inbounds import create_inbounds
 from setup3ui.panel.restore import settings
+from setup3ui.panel.role_state import TRANSIT_PHASE, read_role_state
+from setup3ui.panel.roles import load_role_inputs
 from setup3ui.panel.tls import configure_panel_tls
 
 
@@ -31,12 +35,15 @@ def _panel_health(directory: Path, config: Mapping[str, Any]) -> None:
     verify_https(
         config["panel_domain"], 443 if caddy else config["panel_port"], rows.get("webBasePath") or "/", {200, 302, 303}
     )
-    verify_https(
-        config["subscription_domain"],
-        443 if caddy else config["subscription_port"],
-        (rows.get("subPath") or "/sub/") + "setup-check-missing",
-        {404},
-    )
+    if database_subscription_enabled(rows):
+        verify_https(
+            config["subscription_domain"],
+            443 if caddy else config["subscription_port"],
+            (rows.get("subPath") or "/sub/") + "setup-check-missing",
+            {404},
+        )
+    else:
+        verify_subscriptions_disabled(config["subscription_port"])
 
 
 def _image_id(name: str) -> str:
@@ -138,9 +145,11 @@ def uninstall(directory: Path, *, purge: bool) -> None:
         raise ValueError(f"Could not remove the nftguard table. Files kept in {directory}. {detail.strip()}") from exc
     compose(directory, "down")
     if purge:
+        (directory / ROLE_STATE_FILE).unlink(missing_ok=True)
         # Only delete paths used by this installer.
         for name in (
             "db", "certs", "certbot-work", "certbot-log", "backups", "logs", "caddy-data", "caddy-state", STATE_DIRECTORY,
+            "roles", "presets",
         ):
             path = directory / name
             if path.is_symlink():
@@ -170,6 +179,12 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
     """Replace the database after backing up the current one."""
     import yaml
 
+    role = config.get("role", "none")
+    inputs = load_role_inputs(config) if role != "none" else None
+    if role == "transit" and inputs is not None and not inputs.outbounds:
+        if (read_role_state(directory, role).get(TRANSIT_PHASE) == "active"
+                or not config["transit"]["allow_pending_exits"]):
+            raise ValueError("Resetting this transit requires at least one outbound file.")
     username, password = credentials(auth, interactive=interactive)
     compose_config = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))
     image = compose_config["services"]["panel"]["image"]
@@ -180,8 +195,8 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
     with tempfile.TemporaryDirectory(prefix=".reset-", dir=directory) as stage:
         old_db = Path(stage) / "old-db"
         compose(directory, "stop", "panel")
-        database_dir.rename(old_db)
         try:
+            database_dir.rename(old_db)
             database_dir.mkdir(mode=0o700)
             token = initialize_database(directory, image, username, password)
             panel_url, sub_url, _ = configure_panel_tls(
@@ -192,27 +207,49 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
                 config["subscription_port"],
                 fresh=True,
                 tls_at_panel=not proxy,
+                subscription_enabled=config.get("subscription_enabled", True),
             )
             compose(directory, "up", "-d", "--no-deps", "panel")
             _panel_health(directory, config)
-            if config["reality"] or config["direct_xhttp"] or config["cdn"]:
+            has_inbounds = config["reality"] or config["direct_xhttp"] or config["cdn"]
+            if inputs is not None or has_inbounds:
                 port = 443 if proxy else config["panel_port"]
                 api = PanelAPI(panel, port, settings(database_dir / "x-ui.db")["webBasePath"])
                 api.login(username, password)
-                create_inbounds(api, config, image)
+                if role == "transit" and inputs is not None:
+                    prepared = prepare_transit(directory, config, inputs, api, fresh=True)
+                    role_update = apply_transit(
+                        directory, api, prepared, enable_clients=lambda: create_inbounds(api, config, image),
+                    )
+                    _panel_health(directory, config)
+                    finish_role(directory, config, role_update)
+                elif inputs is not None:
+                    role_update = prepare_role(directory, config, inputs, api, fresh=True)
+                    write_role(directory, api, role_update)
+                    _panel_health(directory, config)
+                    finish_role(directory, config, role_update)
+                if has_inbounds and role != "transit":
+                    create_inbounds(api, config, image)
+            os.chmod(database_dir / "x-ui.db", 0o600)
         except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
             try:
-                compose(directory, "stop", "panel")
-                if database_dir.exists():
-                    shutil.rmtree(database_dir)
-                old_db.rename(database_dir)
+                if old_db.is_dir():
+                    compose(directory, "stop", "panel")
+                    if database_dir.exists():
+                        shutil.rmtree(database_dir)
+                    old_db.rename(database_dir)
+                    restore_role_state(directory, backup)
                 compose(directory, "up", "-d", "--no-deps", "panel")
-            except (OSError, subprocess.CalledProcessError) as exc:
+                _panel_health(directory, config)
+                if role != "none":
+                    verify_restored_xray(directory, role)
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 raise ValueError(f"Reset rollback failed. Database backup: {backup / 'x-ui.db'}.") from exc
             raise
-    os.chmod(database_dir / "x-ui.db", 0o600)
     print(f"Previous database: {backup / 'x-ui.db'}")
-    print(f"Panel: {panel_url}\nSubscription base URL: {sub_url}\nNode API token: {token}")
+    print(f"Panel: {panel_url}")
+    print(f"Subscription base URL: {sub_url}" if config.get("subscription_enabled", True) else "Local subscriptions are disabled.")
+    print(f"Node API token: {token}")
 
 
 def rotate_token(directory: Path, config: Mapping[str, Any], name: str) -> None:

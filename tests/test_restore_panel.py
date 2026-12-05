@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+from setup3ui.deploy.managed import ROLE_STATE_FILE
 from setup3ui.panel.restore import restore_panel, settings
 
 CONFIG = {
@@ -87,7 +88,27 @@ class RestorePanelTest(unittest.TestCase):
         self.compose.assert_not_called()
 
     def test_failed_health_check_restores_previous_database(self) -> None:
-        self.check_https.side_effect = [ValueError("fixture failure"), None]
+        self.check_https.side_effect = [ValueError("fixture failure"), None, None]
         with self.assertRaisesRegex(ValueError, "fixture failure"):
             restore_panel(self.directory, CONFIG, self.source)
         self.assertEqual(settings(self.active)["panelGuid"], "previous-guid")
+
+    def test_disabled_subscriptions_and_role_state_follow_restored_database(self) -> None:
+        role_state = self.directory / ROLE_STATE_FILE
+        role_state.write_text('{"role":"exit"}')
+        with closing(sqlite3.connect(self.source)) as db, db:
+            db.executemany("INSERT INTO settings VALUES (?, ?)", [
+                ("subEnable", "false"), ("subJsonEnable", "true"),
+                ("subJsonURI", "https://subscriptions.example.org/custom/"), ("xrayTemplateConfig", '{"fixture":true}'),
+            ])
+        with patch("setup3ui.panel.restore.verify_subscriptions_disabled") as disabled:
+            backup = restore_panel(self.directory, CONFIG, self.source)
+        disabled.assert_called_once_with(2096)
+        self.check_https.assert_called_once_with("master.example.org", 443, "/previous/", {200, 302, 303})
+        self.assertFalse(role_state.exists())
+        self.assertEqual((backup / ROLE_STATE_FILE).read_text(), '{"role":"exit"}')
+        result = settings(self.active)
+        self.assertEqual(result["subEnable"], "false")
+        self.assertEqual(result["subJsonEnable"], "true")
+        self.assertEqual(result["subJsonURI"], "https://subscriptions.example.org/custom/")
+        self.assertEqual(result["xrayTemplateConfig"], '{"fixture":true}')

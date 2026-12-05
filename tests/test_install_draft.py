@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from setup3ui import install_draft
 from setup3ui.cli import main
+from setup3ui.config import read_config
 from setup3ui.deploy.install import fresh_install_directory
 from setup3ui.install_draft import Draft, InvalidDraft
 
@@ -122,7 +123,7 @@ class WizardTests(TestCase):
         return [call.args[0] for call in prompt.call_args_list]
 
     def test_resume_cdn_at_the_unanswered_field(self) -> None:
-        first = ["", str(self.destination), "caddy", *self.defaults[1:-1], "yes", "yandex", "cdn.example.org"]
+        first = ["", str(self.destination), "", "caddy", *self.defaults[1:-1], "yes", "yandex", "cdn.example.org"]
         with self.assertRaises(KeyboardInterrupt):
             self.run_wizard([*first, KeyboardInterrupt])
         draft = Draft.load(self.path)
@@ -137,7 +138,7 @@ class WizardTests(TestCase):
         self.assertFalse(self.path.exists())
 
     def test_resume_nftguard_allowlist(self) -> None:
-        first = ["", str(self.destination), *self.defaults[:-1], "", "", "y", "2001:db8::1", "192.0.2.5"]
+        first = ["", str(self.destination), "", *self.defaults[:-1], "", "", "y", "2001:db8::1", "192.0.2.5"]
         with self.assertRaises(KeyboardInterrupt):
             self.run_wizard([*first, KeyboardInterrupt])
         draft = Draft.load(self.path)
@@ -174,7 +175,7 @@ class WizardTests(TestCase):
             patch("setup3ui.deploy.managed.managed_directory", return_value=self.destination),
         ):
             with self.assertRaises(SystemExit):
-                self.run_wizard([*self.defaults, "yes"], args)
+                self.run_wizard(["", *self.defaults, "yes"], args)
             self.assertFalse(Draft.load(self.path).panel_installed)
             with self.assertRaises(SystemExit):
                 self.run_wizard(["", "yes"], args)
@@ -198,13 +199,77 @@ class WizardTests(TestCase):
     def test_review_keeps_previous_answers_as_defaults(self) -> None:
         answers = [*self.defaults[:6], "2053", "n", "n", "n"]
         with self.assertRaises(EOFError):
-            self.run_wizard(["", str(self.destination), *answers, "y", EOFError])
+            self.run_wizard(["", str(self.destination), "", *answers, "y", EOFError])
         draft = Draft.load(self.path)
         self.assertEqual(draft.previous["subscription_port"], "2053")
         self.assertNotIn("subscription_port", draft.answers)
-        prompts = self.run_wizard(["", "", "", "", "", "", "", "2096", "", "", "", "yes"])
+        prompts = self.run_wizard(["", "", "", "", "", "", "", "", "2096", "", "", "", "yes"])
         self.assertIn("Main domain [example.org]: ", prompts)
         self.assertEqual(self.install.call_args.args[0]["subscription_port"], 2096)
+
+    def test_role_overrides_from_wizard_are_equivalent_to_yaml_and_resume(self) -> None:
+        overrides = self.root / "overrides.yml"
+        overrides.write_text(
+            "https: certbot\ndomain: new.example.org\nnftguard:\n  enable_vk_output: false\n"
+            "admin_password: fixture-only-password\n",
+            encoding="utf-8",
+        )
+        self.run_wizard([
+            "", str(self.destination), "exit", "example.org", "test@example.org", "",
+            "y", "192.0.2.8", "-", "e", str(overrides), "n",
+        ])
+        self.install.assert_not_called()
+        draft = Draft.load(self.path)
+        self.assertEqual(draft.answers["node_overrides_file"], str(overrides))
+        self.assertNotIn("fixture-only-password", self.path.read_text())
+        self.assertNotIn("fixture-only-password", self.output.getvalue())
+        self.assertIn("gateway.new.example.org", self.output.getvalue())
+        self.assertIn("Blocked", self.output.getvalue())
+        self.assertIn("Allowed", self.output.getvalue())
+
+        prompts = self.run_wizard(["yes", "yes"])
+        self.assertTrue(prompts[-1].startswith("Install with certbot?"))
+        self.assertEqual(len(prompts), 2)
+        full_config = self.root / "full.yml"
+        full_config.write_text(
+            f"role: exit\ninstall_dir: {self.destination}\ndocker_user: fixture\n"
+            "email: test@example.org\nhttps: certbot\ndomain: new.example.org\n"
+            "nftguard:\n  dry_run: true\n  enable_vk_output: false\n  allow_cidrs: 192.0.2.8\n"
+            "admin_password: fixture-only-password\n",
+            encoding="utf-8",
+        )
+        config = read_config(full_config, False)
+        self.assertEqual(self.install.call_args.args[0], config)
+        self.assertFalse(self.path.exists())
+
+    def test_role_override_cannot_change_operation_and_can_be_cleared(self) -> None:
+        valid = self.root / "valid.yml"
+        valid.write_text("https: certbot\n", encoding="utf-8")
+        invalid = self.root / "invalid.yml"
+        invalid.write_text("role: transit\n", encoding="utf-8")
+        prompts = self.run_wizard([
+            "", str(self.destination), "panel", "example.org", "test@example.org",
+            "y", "-", "-", "e", str(valid), "e", str(invalid), "e", "", "n",
+        ])
+        self.install.assert_not_called()
+        self.assertNotIn("node_overrides_file", Draft.load(self.path).answers)
+        self.assertIn("Node overrides cannot change the role", self.output.getvalue())
+        self.assertTrue(prompts[-1].startswith("Install with caddy?"))
+
+    def test_transit_without_exits_requires_explicit_wizard_consent(self) -> None:
+        with (
+            patch("setup3ui.interactive.ask_reality_sni") as ask_sni,
+            patch("setup3ui.host.reality.resolve_sni") as resolve_sni,
+        ):
+            self.run_wizard([
+                "", str(self.destination), "transit", "example.org", "test@example.org", "",
+                "y", "-", "-", "", "n", "n",
+            ])
+        self.assertIn("Transit requires outbound files", self.output.getvalue())
+        ask_sni.assert_not_called()
+        resolve_sni.assert_not_called()
+        self.install.assert_not_called()
+        self.assertFalse(self.destination.exists())
 
     def test_yaml_skips_existing_interactive_draft(self) -> None:
         draft = Draft(self.path, {"action": "install", "install_dir": str(self.destination)})

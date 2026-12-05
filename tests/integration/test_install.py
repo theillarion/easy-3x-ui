@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import yaml
 
-from setup3ui import cli
+from setup3ui import ASSETS, cli
 from setup3ui.config import validate_config
 from setup3ui.deploy import install as setup
 from setup3ui.panel import tls as panel_tls
@@ -152,6 +152,11 @@ class SandboxTest(TestCase):
                     self.assertTrue(docker(*base, "ps", "-q", "extra", capture=True).stdout.strip())
                     self.assertFalse(docker(*base, "ps", "-aq", "certbot", capture=True).stdout.strip())
                     self.assertFalse((directory / "nftguard-state").exists())
+                    for assets_directory in ("roles", "presets"):
+                        shipped = ASSETS / assets_directory
+                        for asset in (path for path in shipped.rglob("*") if path.is_file()):
+                            installed = directory / assets_directory / asset.relative_to(shipped)
+                            self.assertEqual(installed.read_bytes(), asset.read_bytes())
                     subprocess.run(
                         [
                             "runuser", "-u", "nobody", "--", "sh", "-ec",

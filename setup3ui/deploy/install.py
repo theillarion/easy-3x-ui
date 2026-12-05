@@ -17,6 +17,8 @@ from setup3ui.deploy.caddy import prepare_caddy_image, render_caddy
 from setup3ui.deploy.compose import render_compose
 from setup3ui.deploy.managed import grant_installation_access
 from setup3ui.deploy.nftguard import STATE_DIRECTORY, TABLE_MARKER, check_available, remove_table, wait_ready
+from setup3ui.deploy.role_apply import finish_role, prepare_role, write_role
+from setup3ui.deploy.transit import TransitActivationTimeout, apply_transit, prepare_transit
 from setup3ui.host.dns import check_dns
 from setup3ui.host.docker import docker, prepare_docker
 from setup3ui.host.files import atomic_write, check_root_owned_directory
@@ -24,8 +26,9 @@ from setup3ui.host.preflight import check_host
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.bootstrap import credentials, initialize_database
 from setup3ui.panel.discovery import discover_panels, show_panels
-from setup3ui.panel.health import verify_https
+from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
 from setup3ui.panel.inbounds import create_inbounds, default_reality_tag
+from setup3ui.panel.roles import load_role_inputs
 from setup3ui.panel.tls import _backup_database, configure_panel_tls
 from setup3ui.terminal import Terminal
 
@@ -51,6 +54,25 @@ def fresh_install_directory(path: Path) -> Path:
     return directory
 
 
+def _verify_endpoints(
+    config: Mapping[str, Any], panel_url: str, sub_url: str, *, subscription_enabled: bool,
+) -> None:
+    use_caddy = config["https"] == "caddy"
+    verify_https(
+        config["panel_domain"],
+        443 if use_caddy else config["panel_port"],
+        "/" + panel_url.split("/", 3)[3],
+        {200, 302, 303},
+    )
+    if subscription_enabled:
+        sub_path = "/" + sub_url.split("/", 3)[3] + "setup-check-" + secrets.token_hex(12)
+        verify_https(
+            config["subscription_domain"], 443 if use_caddy else config["subscription_port"], sub_path, {404},
+        )
+    else:
+        verify_subscriptions_disabled(config["subscription_port"])
+
+
 def install(
     config: Mapping[str, Any],
     ports: Mapping[str, int],
@@ -70,13 +92,15 @@ def install(
     if os.geteuid() != 0:
         raise ValueError("Run install with sudo.")
     use_caddy = config["https"] == "caddy"
+    role = config.get("role", "none")
+    inputs = load_role_inputs(config) if source is None and role != "none" else None
     directory = fresh_install_directory(Path(config["install_dir"]).resolve())
     existing = [panel for panel in discover_panels() if panel["running"]]
     if existing:
         show_panels(existing)
         raise ValueError("An existing panel is running. Use discover to find its database before moving it.")
     if source:
-        from setup3ui.panel.restore import backup_file, panel_paths, stage_database
+        from setup3ui.panel.restore import backup_file, panel_paths, settings, stage_database
 
         source = backup_file(source)
     else:
@@ -113,9 +137,12 @@ def install(
     directory.mkdir(mode=0o700)
     compose = ("compose", "--project-directory", str(directory), "-f", str(directory / "compose.yml"))
     compose_started = False
+    activation_error = None
     try:
         for name in ("db", "logs"):
             (directory / name).mkdir(mode=0o700)
+        for name in ("roles", "presets"):
+            shutil.copytree(ASSETS / name, directory / name)
         atomic_write(directory / "compose.yml", definition.encode(), 0o600)
         if guard["enabled"]:
             stage("Check nftguard access")
@@ -128,10 +155,12 @@ def install(
         token = ""
         restore_paths = None
         database = directory / "db" / "x-ui.db"
+        subscription_enabled = config.get("subscription_enabled", True)
         if source:
             stage("Restore panel database")
             stage_database(source, database)
             restore_paths = panel_paths(database)
+            subscription_enabled = database_subscription_enabled(settings(database))
         else:
             stage("Create panel database")
             token = initialize_database(directory, image, username, password)
@@ -167,6 +196,7 @@ def install(
             tls_at_panel=not use_caddy,
             restore_paths=restore_paths,
             staged_database=database if source else None,
+            subscription_enabled=subscription_enabled,
         )
         saved = {key: value for key, value in config.items() if key not in {"admin_username", "admin_password"}}
         if source is None:
@@ -184,17 +214,33 @@ def install(
             stage("Verify nftguard")
             wait_ready(directory)
         stage("Verify HTTPS")
-        verify_https(
-            panel, 443 if use_caddy else config["panel_port"], "/" + panel_url.split("/", 3)[3], {200, 302, 303}
-        )
-        sub_path = "/" + sub_url.split("/", 3)[3] + "setup-check-" + secrets.token_hex(12)
-        verify_https(subscription, 443 if use_caddy else config["subscription_port"], sub_path, {404})
-        if source is None and (config["reality"] or config["direct_xhttp"] or config["cdn"]):
-            stage("Create inbounds")
+        _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+        has_inbounds = config["reality"] or config["direct_xhttp"] or config["cdn"]
+        if source is None and (inputs is not None or has_inbounds):
             api = PanelAPI(panel, 443 if use_caddy else config["panel_port"], "/" + panel_url.split("/", 3)[3])
             api.login(username, password)
-            _backup_database(database, directory)
-            create_inbounds(api, config, image)
+            if role == "transit" and inputs is not None:
+                stage("Block client traffic before enabling transit")
+                prepared = prepare_transit(directory, config, inputs, api, fresh=True)
+                try:
+                    role_update = apply_transit(
+                        directory, api, prepared, enable_clients=lambda: create_inbounds(api, config, image),
+                    )
+                except TransitActivationTimeout as exc:
+                    activation_error = exc
+                    role_update = exc.pending
+                _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+                finish_role(directory, config, role_update)
+            elif inputs is not None:
+                stage("Apply role settings")
+                role_update = prepare_role(directory, config, inputs, api, fresh=True)
+                write_role(directory, api, role_update)
+                _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+                finish_role(directory, config, role_update)
+            if has_inbounds and role != "transit":
+                stage("Create inbounds")
+                _backup_database(database, directory)
+                create_inbounds(api, config, image)
         stage("Finish installation")
         with (directory / "logs" / "setup.log").open("a", encoding="utf-8") as log:
             log.write("Installed 3x-ui and verified HTTPS from this server.\n")
@@ -214,7 +260,15 @@ def install(
                 ) from exc
         shutil.rmtree(directory)
         raise
-    lines = [f"Panel: {panel_url}", f"Subscription base URL: {sub_url}"]
+    lines = [f"Panel: {panel_url}"]
+    lines.append(f"Subscription base URL: {sub_url}" if subscription_enabled else "Local subscriptions are disabled.")
+    if role == "panel" and source is None:
+        lines.append("Enable 2FA in the panel settings.")
+    if role == "transit" and inputs is not None:
+        if activation_error is not None or not inputs.outbounds:
+            lines.append("Transit is waiting for an exit. Client traffic is blocked.")
+        else:
+            lines.append("Transit is active.")
     if token:
         lines.append(f"Node API token: {token}")
     lines.append("Public access can be checked with the test command.")
@@ -222,3 +276,5 @@ def install(
         terminal.box("Installation complete", lines)
     else:
         print("\n".join(lines))
+    if activation_error is not None:
+        raise activation_error

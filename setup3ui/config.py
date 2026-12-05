@@ -10,6 +10,8 @@ from ipaddress import IPv4Network, ip_network
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from setup3ui import ASSETS
+
 if TYPE_CHECKING:
     from yaml.nodes import MappingNode
 
@@ -19,6 +21,7 @@ DEFAULTS = {
     "install_dir": "/opt/3x-ui",
     "panel_port": 2053,
     "subscription_port": 2096,
+    "subscription_enabled": True,
     "reality": False,
     "direct_xhttp": False,
     "reality_port": 443,
@@ -34,6 +37,11 @@ NFTGUARD_DEFAULTS = {
     "allow_cidrs6": "",
 }
 OPTIONAL_FIELDS = {
+    "role",
+    "panel",
+    "transit",
+    "routing_file",
+    "dns_file",
     "nftguard",
     "domain",
     "panel_domain",
@@ -51,6 +59,9 @@ OPTIONAL_FIELDS = {
     "direct_xhttp_tag",
     "inbound_templates",
 }
+ROLES = ("none", "panel", "transit", "exit")
+PANEL_FIELDS = {"sub_json_enable", "sub_json_routing_rules", "sub_json_dns"}
+TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files"}
 INBOUND_TEMPLATES = {"reality", "direct_xhttp", "selectel", "yandex"}
 CDN_FIELDS = {"provider", "edge", "path", "port", "remark", "origin", "tag"}
 AUTH_FIELDS = {"admin_username", "admin_password"}
@@ -95,29 +106,74 @@ def _load_yaml(path: Path) -> object:
         raise ValueError(f"Invalid YAML{location}.") from None
 
 
-def read_config(path: Path, force: bool, *, installed: bool = False) -> dict[str, Any]:
+def read_config(
+    path: Path, force: bool, *, installed: bool = False, restoring: bool = False,
+) -> dict[str, Any]:
     """Load setup YAML and preserve the service selection of older installations."""
     raw = _load_yaml(path)
     if installed and isinstance(raw, dict):
         raw.setdefault("nftguard", {"enabled": False})
-    return validate_config(raw, force)
+    return validate_config(raw, force, restoring=installed or restoring)
 
 
-def validate_config(raw: object, force: bool = False, *, pending_sni: bool = False) -> dict[str, Any]:
+def merge_config(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """Overlay mappings recursively, replacing lists and scalar values."""
+    result = dict(base)
+    for key, value in override.items():
+        previous = result.get(key)
+        result[key] = merge_config(previous, value) if isinstance(previous, dict) and isinstance(value, dict) else value
+    return result
+
+
+def role_asset_root(directory: Path) -> Path:
+    """Use the saved profiles on an installed node and the package elsewhere."""
+    return directory if (directory / "config.yml").is_file() else ASSETS
+
+
+def role_profile(role: str, root: Path) -> dict[str, Any]:
+    """Read a role's defaults from the selected asset directory."""
+    if role == "none":
+        return {}
+    path = root / "roles" / f"{role}.yml"
+    data = _load_yaml(path)
+    if not isinstance(data, dict):
+        raise ValueError(f"Role profile {path} must be a mapping.")
+    return data
+
+
+def role_defaults(role: str, directory: Path) -> dict[str, Any]:
+    """Load profile values while leaving inherited asset references implicit."""
+    profile = role_profile(role, role_asset_root(directory))
+    defaults = {key: value for key, value in profile.items() if key not in {"routing_file", "dns_file"}}
+    if isinstance(defaults.get("panel"), dict):
+        defaults["panel"] = {
+            key: value for key, value in defaults["panel"].items() if key != "sub_json_routing_rules"
+        }
+    return defaults
+
+
+def validate_config(
+    raw: object, force: bool = False, *, pending_sni: bool = False, restoring: bool = False,
+) -> dict[str, Any]:
     """Apply defaults and validate the loaded configuration."""
     if not isinstance(raw, dict):
         raise ValueError("The YAML config must be a mapping.")
-    _run_options(raw)
+    _, backup, _ = _run_options(raw)
     source = {key: value for key, value in raw.items() if key not in RUN_FIELDS}
-    config = DEFAULTS | _clean_fields(
+    explicit = _clean_fields(
         source, DEFAULTS.keys() | OPTIONAL_FIELDS | SNI_RUN_FIELDS, "config", force,
     )
+    role = explicit.get("role", "none")
+    if role not in ROLES:
+        raise ValueError("role must be none, panel, transit, or exit.")
+    directory = explicit.get("install_dir", DEFAULTS["install_dir"])
+    if not isinstance(directory, str) or not Path(directory).is_absolute():
+        raise ValueError("install_dir must be an absolute path.")
+    config = merge_config(DEFAULTS | {"role": role}, merge_config(role_defaults(role, Path(directory)), explicit))
     config.setdefault("cdn", [])
     config["nftguard"] = _nftguard_options(config.get("nftguard", {}), force)
     if config["https"] not in ("certbot", "caddy"):
         raise ValueError("https must be certbot or caddy.")
-    if not isinstance(config["install_dir"], str) or not Path(config["install_dir"]).is_absolute():
-        raise ValueError("install_dir must be an absolute path.")
     if "docker_user" in config:
         user = config["docker_user"]
         validate_docker_user(user)
@@ -126,7 +182,7 @@ def validate_config(raw: object, force: bool = False, *, pending_sni: bool = Fal
             value = config[field]
             if not isinstance(value, str) or not value.strip() or any(c in value for c in "\0\r\n"):
                 raise ValueError(f"{field} must be a non-empty string.")
-    for field in ("reality", "direct_xhttp"):
+    for field in ("reality", "direct_xhttp", "subscription_enabled"):
         if type(config[field]) is not bool:
             raise ValueError(f"{field} must be true or false.")
     if "inbound_templates" in config:
@@ -153,6 +209,7 @@ def validate_config(raw: object, force: bool = False, *, pending_sni: bool = Fal
     if config["cdn"] and config["https"] != "caddy":
         raise ValueError("CDN backends require Caddy.")
     config["cdn"] = _read_cdns(config, force)
+    _validate_role(config, force, restoring=restoring or backup is not None)
     _validate_sni_options(config)
     names = config.get("reality_sni", ["www.cloudflare.com"])
     if not isinstance(names, list) or not names:
@@ -178,6 +235,53 @@ def validate_config(raw: object, force: bool = False, *, pending_sni: bool = Fal
         config["reality_address"] = _hostname(config.get("reality_address", config.get("domain")), "reality_address")
     port_plan(config)
     return config
+
+
+def _absolute_file(value: object, field: str) -> None:
+    if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
+        raise ValueError(f"{field} must be an absolute path.")
+
+
+def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> None:
+    role = config["role"]
+    has_inbounds = config["reality"] or config["direct_xhttp"] or bool(config["cdn"])
+    for field in ("routing_file", "dns_file"):
+        if field in config:
+            if role not in ("transit", "exit"):
+                raise ValueError(f"{field} requires the transit or exit role.")
+            _absolute_file(config[field], field)
+    for field, allowed in (("panel", PANEL_FIELDS), ("transit", TRANSIT_FIELDS)):
+        if field == role:
+            block = config.setdefault(field, {})
+            if not isinstance(block, dict):
+                raise ValueError(f"{field} must be a mapping.")
+            config[field] = _clean_fields(block, allowed, field, force)
+        elif field in config:
+            raise ValueError(f"{field} settings require the {field} role.")
+    if role == "panel":
+        if has_inbounds:
+            raise ValueError("The panel role does not support client transports.")
+        panel = config["panel"]
+        if type(panel.setdefault("sub_json_enable", True)) is not bool:
+            raise ValueError("panel.sub_json_enable must be true or false.")
+        if "sub_json_routing_rules" in panel:
+            _absolute_file(panel["sub_json_routing_rules"], "panel.sub_json_routing_rules")
+        dns = panel.setdefault("sub_json_dns", "")
+        if not isinstance(dns, str):
+            raise ValueError("panel.sub_json_dns must be a string containing a JSON object or an empty string.")
+    elif role == "transit":
+        if not has_inbounds:
+            raise ValueError("The transit role requires at least one client transport.")
+        transit = config["transit"]
+        if type(transit.setdefault("allow_pending_exits", False)) is not bool:
+            raise ValueError("transit.allow_pending_exits must be true or false.")
+        files = transit.setdefault("outbound_files", [])
+        if not isinstance(files, list):
+            raise ValueError("transit.outbound_files must be a list of absolute paths.")
+        for path in files:
+            _absolute_file(path, "transit.outbound_files")
+        if not files and not (transit["allow_pending_exits"] or restoring):
+            raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
 
 
 def nftguard_allowlist(value: object, version: int) -> str:
@@ -373,7 +477,8 @@ def use_saved_paths(raw: object, current: Mapping[str, Any], config: dict[str, A
     if raw.get("direct_xhttp_path") == "generate" and current["direct_xhttp"]:
         config["direct_xhttp_path"] = current["direct_xhttp_path"]
     saved_ports = {backend["port"]: backend for backend in current["cdn"]}
-    for backend, source in zip(config["cdn"], raw.get("cdn", []), strict=True):
-        old = saved_ports.get(backend["port"])
-        if source.get("path") == "generate" and old and old["provider"] == backend["provider"]:
-            backend["path"] = old["path"]
+    if "cdn" in raw:
+        for backend, source in zip(config["cdn"], raw["cdn"], strict=True):
+            old = saved_ports.get(backend["port"])
+            if source.get("path") == "generate" and old and old["provider"] == backend["provider"]:
+                backend["path"] = old["path"]

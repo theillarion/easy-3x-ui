@@ -1,0 +1,14 @@
+{
+  "domainStrategy": "IPOnDemand",
+  "rules": [
+    {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+    {"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"},
+    {"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"},
+    {"type": "field", "inboundTag": ["transit-dns-direct"], "outboundTag": "direct"},
+    {"type": "field", "inboundTag": ["transit-dns-proxy"], "balancerTag": "proxy"},
+    {"type": "field", "domain": ["ext:geosite_RU.dat:ru-blocked"], "balancerTag": "proxy"},
+    {"type": "field", "domain": ["ext:geosite_RU.dat:ru-available-only-inside"], "outboundTag": "direct"},
+    {"type": "field", "domain": ["geosite:category-ru"], "outboundTag": "direct"},
+    {"type": "field", "ip": ["geoip:ru"], "outboundTag": "direct"}
+  ]
+}

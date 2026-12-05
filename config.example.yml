@@ -4,6 +4,7 @@
 # admin_password: "change this password"
 domain: example.com
 email: admin@example.com
+# role: none  # panel, transit or exit use a dedicated profile.
 # docker_user: deploy  # Uses the user who ran sudo when omitted.
 https: caddy
 reality: true

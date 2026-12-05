@@ -237,7 +237,15 @@ class TransportTests(TestCase):
                     )
                     direct = next(item for item in inbounds if item["port"] == 8443)
                     self.assertEqual(direct["remark"], "Custom XHTTP fixture")
-                    for inbound in (direct, next(item for item in inbounds if item["port"] == 8444)):
+                    tcp = next(item for item in inbounds if item["port"] == 8444)
+                    reality_tags = {direct["tag"], tcp["tag"]}
+                    for inbound in (direct, tcp):
+                        sniffing = inbound["sniffing"]
+                        if isinstance(sniffing, str):
+                            sniffing = json.loads(sniffing)
+                        self.assertIs(sniffing["enabled"], True)
+                        self.assertEqual(sniffing["destOverride"], ["http", "tls", "quic"])
+                        self.assertIs(sniffing["routeOnly"], True)
                         stream = inbound["streamSettings"]
                         if isinstance(stream, str):
                             stream = json.loads(stream)
@@ -358,6 +366,22 @@ class TransportTests(TestCase):
                     panel_id = docker(
                         *base, "ps", "-q", "panel", capture=True
                     ).stdout.strip()
+                    runtime_path = "/app/bin/config.json"
+                    runtime = json.loads(
+                        docker("exec", panel_id, "cat", runtime_path, capture=True).stdout
+                    )
+                    runtime_inbounds = {
+                        inbound["tag"]: inbound
+                        for inbound in runtime["inbounds"]
+                        if inbound["tag"] in reality_tags
+                    }
+                    self.assertEqual(runtime_inbounds.keys(), reality_tags)
+                    for tag, inbound in runtime_inbounds.items():
+                        with self.subTest(tag=tag):
+                            sniffing = inbound["sniffing"]
+                            self.assertIs(sniffing["enabled"], True)
+                            self.assertEqual(sniffing["destOverride"], ["http", "tls", "quic"])
+                            self.assertIs(sniffing["routeOnly"], True)
                     bin_path = docker(
                         "exec",
                         panel_id,
@@ -366,6 +390,7 @@ class TransportTests(TestCase):
                         'printf "%s" /app/bin/xray-linux-*',
                         capture=True,
                     ).stdout
+                    docker("exec", panel_id, bin_path, "run", "-test", "-config", runtime_path)
                     with subprocess.Popen(
                         [
                             "docker",

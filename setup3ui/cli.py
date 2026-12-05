@@ -15,9 +15,11 @@ from setup3ui.config import (
     AUTH_FIELDS,
     DEFAULTS,
     DOMAIN,
+    RUN_FIELDS,
     SNI_RUN_FIELDS,
     _load_yaml,
     _run_options,
+    merge_config,
     port_plan,
     read_config,
     use_saved_paths,
@@ -36,7 +38,7 @@ def backup_defaults(source: Path) -> dict[str, Any]:
     defaults: dict[str, Any] = {}
     bundled_config = source / "config.yml"
     if source.is_dir() and bundled_config.is_file():
-        config = read_config(bundled_config, False)
+        config = read_config(bundled_config, False, restoring=True)
         excluded = AUTH_FIELDS | {"install_dir", "docker_user"}
         defaults.update({key: value for key, value in config.items() if key not in excluded})
     elif values.get("webListen") == "127.0.0.1" and not values.get("webCertFile"):
@@ -147,6 +149,15 @@ def _install_summary(config: dict[str, Any]) -> None:
         "Subscriptions": f"{config['subscription_domain']}:{config['subscription_port']}",
         "ACME HTTP": str(ports["ACME HTTP"]),
     }
+    if config.get("role", "none") != "none":
+        summary["Role"] = config["role"]
+    if not config.get("subscription_enabled", True):
+        summary["Subscriptions"] = "Disabled"
+    if config.get("role") == "transit":
+        from setup3ui.panel.roles import load_role_inputs
+
+        tags = [outbound["tag"] for outbound in load_role_inputs(config).outbounds]
+        summary["Transit exits"] = ", ".join(tags) if tags else "Pending, client traffic blocked"
     if "Caddy HTTPS" in ports:
         summary["Caddy HTTPS"] = str(ports["Caddy HTTPS"])
     if config["reality"]:
@@ -164,6 +175,8 @@ def _install_summary(config: dict[str, Any]) -> None:
     summary["Scanner protection"] = (
         ("Dry run" if guard["dry_run"] else "Enforcing") if guard["enabled"] else "Disabled"
     )
+    if "Role" in summary and guard["enabled"]:
+        summary["VK/MAX/OK output"] = "Blocked" if guard["enable_vk_output"] else "Allowed"
     terminal.pairs(summary)
     if guard["enabled"] and not guard["dry_run"]:
         print("Check that the nftguard allowlist includes your management SSH address.")
@@ -183,6 +196,7 @@ def _report_install_interrupt(path: Path) -> Iterator[None]:
 def _interactive_install(args: argparse.Namespace, *, menu: bool, explicit_directory: bool) -> list[str]:
     from setup3ui.deploy.install import fresh_install_directory, install
     from setup3ui.deploy.managed import managed_directory, operation_lock
+    from setup3ui.deploy.transit import TransitActivationTimeout
     from setup3ui.install_draft import Draft, InvalidDraft, draft_lock
     from setup3ui.interactive import Questions, ask_config, ask_reality_sni
     from setup3ui.terminal import Terminal
@@ -273,10 +287,16 @@ def _interactive_install(args: argparse.Namespace, *, menu: bool, explicit_direc
             source, defaults = _interactive_backup(draft, args.backup_source)
 
         while True:
-            raw = ask_config(defaults, choose_sni=False, questions=questions)
-            choose_sni = source is None and (raw["reality"] or raw["direct_xhttp"])
+            raw = ask_config(
+                defaults | {"install_dir": directory}, choose_sni=False, questions=questions,
+                select_role=source is None,
+            )
+            raw["install_dir"] = directory
+            choose_sni = source is None and raw["role"] == "none" and (raw["reality"] or raw["direct_xhttp"])
             try:
-                config = validate_config(raw | {"install_dir": directory}, pending_sni=choose_sni)
+                config = validate_config(raw, pending_sni=choose_sni, restoring=source is not None)
+                if source is None:
+                    _check_role_files(config)
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 if input("Review your answers? [Y/n] ").strip().lower() not in {"", "y", "yes"}:
@@ -284,21 +304,100 @@ def _interactive_install(args: argparse.Namespace, *, menu: bool, explicit_direc
                 draft.review()
                 continue
             break
-        if choose_sni:
-            config.update(ask_reality_sni(config, questions=questions))
-            config = validate_config(config)
-        _install_summary(config)
-        if input(f"Install with {config['https']}? [y/N] ").strip().lower() not in {"y", "yes"}:
-            print("Install cancelled. Your answers are saved.")
-            return []
+        if source is None and config["role"] != "none":
+            confirmed_config = _confirm_role_config(raw, config, draft)
+            if confirmed_config is None:
+                return []
+            config = _resolve_install_sni(confirmed_config)
+        else:
+            if choose_sni:
+                config.update(ask_reality_sni(config, questions=questions))
+                config = validate_config(config)
+            _install_summary(config)
+            if input(f"Install with {config['https']}? [y/N] ").strip().lower() not in {"y", "yes"}:
+                print("Install cancelled. Your answers are saved.")
+                return []
         with operation_lock():
-            install(config, port_plan(config), source=source, interactive=True)
+            activation_error = None
+            try:
+                install(config, port_plan(config), source=source, interactive=True)
+            except TransitActivationTimeout as exc:
+                activation_error = exc
             if os.environ.get("SETUP_3X_UI_DEPLOY_CLI") == "1":
                 draft.panel_installed = True
                 draft.save()
                 deploy_when_requested()
             path.unlink()
+            if activation_error is not None:
+                raise activation_error
     return []
+
+
+def _confirm_role_config(
+    raw: dict[str, Any], base: dict[str, Any], draft: "Draft",
+) -> dict[str, Any] | None:
+    saved_path = draft.answers.get("node_overrides_file", "")
+    path = saved_path
+    while True:
+        try:
+            config = _role_overrides(raw, Path(path)) if path else base
+        except (ValueError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            config = None
+            prompt = "Choose another node overrides file? [e/N] "
+        else:
+            if path != saved_path:
+                if path:
+                    draft.answers["node_overrides_file"] = path
+                else:
+                    draft.answers.pop("node_overrides_file", None)
+                draft.save()
+                saved_path = path
+            _install_summary(config)
+            prompt = f"Install with {config['https']}? [y/N/e to load node overrides] "
+        choice = input(prompt).strip().lower()
+        if choice in {"e", "edit"}:
+            entered = input("Node overrides YAML path (Enter to clear): ").strip()
+            path = str(Path(entered).absolute()) if entered else ""
+            continue
+        if config is not None and choice in {"y", "yes"}:
+            return config
+        print("Install cancelled. Your answers are saved.")
+        return None
+
+
+def _role_overrides(raw: dict[str, Any], path: Path) -> dict[str, Any]:
+    explicit = _load_yaml(path)
+    if not isinstance(explicit, dict):
+        raise ValueError("The node overrides YAML must be a mapping.")
+    if RUN_FIELDS.intersection(explicit) or any(
+        field in explicit and explicit[field] != raw[field] for field in ("role", "install_dir")
+    ):
+        raise ValueError("Node overrides cannot change the role, installation directory, or operation.")
+    config = validate_config(merge_config(raw, explicit))
+    _check_role_files(config)
+    return config
+
+
+def _use_installed_settings(
+    raw: object, current: dict[str, Any], config: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve generated paths and stable tags using the saved installation."""
+    use_saved_paths(raw, current, config)
+    if isinstance(raw, dict) and "nftguard" not in raw:
+        config["nftguard"] = current["nftguard"]
+    for field in ("reality_tag", "direct_xhttp_tag"):
+        if field in current:
+            config.setdefault(field, current[field])
+    return validate_config(config)
+
+
+def _resolve_install_sni(config: dict[str, Any]) -> dict[str, Any]:
+    if not SNI_RUN_FIELDS.intersection(config):
+        return config
+    from setup3ui.host.reality import resolve_sni
+
+    return resolve_sni(config)
 
 
 def _interactive_backup(draft: "Draft", explicit_source: Path | None) -> tuple[Path, dict[str, Any]]:
@@ -335,6 +434,17 @@ def _interactive_backup(draft: "Draft", explicit_source: Path | None) -> tuple[P
             draft.save()
 
 
+def _check_role_files(config: dict[str, Any]) -> None:
+    """Check inputs and targets before a fresh installation or standalone validation."""
+    if config["role"] == "none":
+        return
+    from setup3ui.panel.roles import load_role_inputs, render_xray_template
+
+    inputs = load_role_inputs(config)
+    if not (Path(config["install_dir"]) / "config.yml").is_file():
+        render_xray_template(config, inputs)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse command arguments and run the selected setup step."""
     parser = argparse.ArgumentParser(description="Validate settings, check the host, or print Compose.")
@@ -346,6 +456,7 @@ def main(argv: list[str] | None = None) -> None:
             "install",
             "prepare-docker",
             "preflight",
+            "render",
             "render-compose",
             "render-caddy",
             "issue-cert",
@@ -384,6 +495,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
     parser.add_argument("--docker-user", help="Linux user to add to the docker group during prepare-docker.")
     parser.add_argument("--force", action="store_true", help="Ignore unknown YAML fields.")
+    parser.add_argument(
+        "--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.",
+    )
     raw_args = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(raw_args)
     try:
@@ -533,15 +647,44 @@ def main(argv: list[str] | None = None) -> None:
             raw = _load_yaml(args.config)
             if not isinstance(raw, dict):
                 raise ValueError("The YAML config must be a mapping.")
-            config = validate_config(defaults | raw, args.force)
+            config = validate_config(merge_config(defaults, raw), args.force, restoring=True)
         else:
-            config = read_config(args.config, args.force)
+            config = (
+                read_config(args.config, args.force, restoring=True)
+                if args.action == "install" and args.backup_source
+                else read_config(args.config, args.force)
+            )
+        if args.action in {"validate", "install"} and not args.backup_source:
+            _check_role_files(config)
         if args.action == "adopt" and SNI_RUN_FIELDS.intersection(config):
             raise ValueError("Run REALITY SNI selection separately after adoption.")
-        if args.action == "install" and SNI_RUN_FIELDS.intersection(config):
-            from setup3ui.host.reality import resolve_sni
+        if args.action == "install":
+            from setup3ui.deploy.reconfigure import check_same_role
 
-            config = resolve_sni(config)
+            if not args.backup_source:
+                saved = Path(config["install_dir"]) / "config.yml"
+                if saved.is_file():
+                    check_same_role(read_config(saved, False, installed=True), config)
+            config = _resolve_install_sni(config)
+        if args.action == "render":
+            from setup3ui.panel.roles import load_role_inputs, render_xray_template
+
+            directory = Path(config["install_dir"])
+            saved = directory / "config.yml"
+            if saved.is_file():
+                from setup3ui.deploy.reconfigure import check_same_role
+                from setup3ui.deploy.role_apply import render_live_role
+
+                current = read_config(saved, False, installed=True)
+                check_same_role(current, config)
+                config = _use_installed_settings(_load_yaml(args.config), current, config)
+                template = render_live_role(
+                    directory, config, load_role_inputs(config), force=args.force_role_conflicts,
+                )
+            else:
+                template = render_xray_template(config, load_role_inputs(config))
+            print(json.dumps(template, indent=2))
+            return
         if args.action == "render-compose":
             from setup3ui.deploy.compose import render_compose
 
@@ -591,6 +734,7 @@ def main(argv: list[str] | None = None) -> None:
                 config["panel_port"],
                 config["subscription_domain"],
                 config["subscription_port"],
+                subscription_enabled=config.get("subscription_enabled", True),
             )
             if backup:
                 print(f"Database backup: {backup}")
@@ -613,39 +757,51 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "install":
             from setup3ui.deploy.install import install
             from setup3ui.deploy.managed import operation_lock
+            from setup3ui.deploy.transit import TransitActivationTimeout
 
             with operation_lock():
                 local_config = Path(config["install_dir"]) / "config.yml"
                 if local_config.is_file():
                     current = read_config(local_config, False, installed=True)
+                    explicit_subscription = False
                     if args.backup_source:
                         raise ValueError("Use restore to replace a database in an existing installation.")
                     if args.config:
                         incoming = _load_yaml(args.config)
-                        use_saved_paths(incoming, current, config)
-                        if isinstance(incoming, dict) and "nftguard" not in incoming:
-                            config["nftguard"] = current["nftguard"]
-                        config = validate_config(config)
-                    for field in ("reality_tag", "direct_xhttp_tag"):
-                        if field in current:
-                            config.setdefault(field, current[field])
+                        explicit_subscription = (
+                            isinstance(incoming, dict)
+                            and "subscription_enabled" in incoming
+                            and not args.config.samefile(local_config)
+                        )
+                    else:
+                        incoming = None
+                    config = _use_installed_settings(incoming, current, config)
                     comparable = {key: value for key, value in config.items() if key not in AUTH_FIELDS}
-                    if current != comparable:
+                    if current != comparable or config["role"] != "none" or explicit_subscription:
                         from setup3ui.deploy.managed import managed_directory
                         from setup3ui.deploy.reconfigure import apply_config
 
                         auth = {key: value for key, value in config.items() if key in AUTH_FIELDS}
+                        options = {"interactive": not args.config}
+                        if args.force_role_conflicts:
+                            options["force_role_conflicts"] = True
+                        if explicit_subscription:
+                            options["manage_subscriptions"] = True
                         apply_config(
                             managed_directory(local_config.parent),
                             current,
                             comparable,
                             auth,
-                            interactive=not args.config,
+                            **options,
                         )
                     else:
                         print("Settings already match.")
                 else:
-                    install(config, ports, source=args.backup_source, interactive=not args.config)
+                    try:
+                        install(config, ports, source=args.backup_source, interactive=not args.config)
+                    except TransitActivationTimeout:
+                        deploy_when_requested()
+                        raise
                 deploy_when_requested()
             return
         if args.action == "preflight":

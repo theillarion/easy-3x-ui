@@ -12,13 +12,16 @@ from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
 from setup3ui.deploy.caddy import render_caddy
 from setup3ui.deploy.lifecycle import _panel_health
-from setup3ui.deploy.managed import backup_installation, compose
+from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_snapshot
+from setup3ui.deploy.role_apply import finish_role, prepare_role, verify_restored_xray, verify_running_xray, write_role
+from setup3ui.deploy.transit import TransitActivationTimeout, apply_transit, prepare_transit, verify_blocked
 from setup3ui.host.dns import check_dns
 from setup3ui.host.files import atomic_write
 from setup3ui.host.preflight import tcp_listeners
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.inbounds import _cdn
 from setup3ui.panel.restore import settings
+from setup3ui.panel.roles import load_role_inputs
 from setup3ui.panel.tls import configure_panel_tls
 
 TRANSPORT_KEYS = {"reality_sni", "reality_target", "direct_xhttp_path", "reality_address"}
@@ -49,11 +52,11 @@ def _login(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], 
         username = input("Current panel username: ").strip()
         password = getpass.getpass("Current panel password: ")
     if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
-        raise ValueError("Provide admin_username and admin_password for inbound changes.")
+        raise ValueError("Provide admin_username and admin_password for panel API changes.")
     code = ""
     if api.needs_two_factor():
         if not sys.stdin.isatty():
-            raise ValueError("Inbound changes on a panel with 2FA need a terminal.")
+            raise ValueError("Panel API changes on a panel with 2FA need a terminal.")
         code = getpass.getpass("Current 2FA code: ")
     api.login(username, password, code)
     return api
@@ -93,6 +96,14 @@ def _reload_caddy(directory: Path) -> None:
     compose(directory, "exec", "-T", "caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
 
 
+def check_same_role(current: Mapping[str, Any], desired: Mapping[str, Any]) -> None:
+    """Refuse a change to the installed role before changing any settings."""
+    installed = current.get("role", "none")
+    requested = desired.get("role", "none")
+    if installed != requested:
+        raise ValueError(f"Changing the installed role from {installed} to {requested} requires migration.")
+
+
 def apply_config(
     directory: Path,
     current: Mapping[str, Any],
@@ -100,10 +111,13 @@ def apply_config(
     auth: Mapping[str, Any],
     *,
     interactive: bool = True,
+    force_role_conflicts: bool = False,
+    manage_subscriptions: bool = False,
 ) -> None:
     """Apply supported config changes with rollback from a local snapshot."""
     import yaml
 
+    check_same_role(current, desired)
     fixed = {
         "https",
         "install_dir",
@@ -129,6 +143,11 @@ def apply_config(
         if port in added:
             raise ValueError(f"TCP port {port} is in use at {address} by {', '.join(owners) or 'unknown owner'}.")
     changed = {name for name in desired.keys() | current.keys() if desired.get(name) != current.get(name)}
+    role = desired.get("role", "none")
+    if role == "transit" and changed & (TRANSPORT_KEYS | {
+        "cdn", "reality_tag", "direct_xhttp_tag", "inbound_templates",
+    }):
+        raise ValueError("Keep the existing client inbounds when reapplying a transit role.")
     auth_required = bool(changed & TRANSPORT_KEYS and (current["reality"] or current["direct_xhttp"]))
     cdn_changes = []
     for port in sorted(previous_cdns):
@@ -139,7 +158,8 @@ def apply_config(
             cdn_changes.append(backend)
     changes: list[dict[str, Any]] = []
     api = None
-    if auth_required or cdn_changes or added:
+    apply_role = role != "none" or manage_subscriptions or "subscription_enabled" in changed
+    if auth_required or cdn_changes or added or apply_role:
         api = _login(directory, current, auth, interactive=interactive)
         for name, needed, xhttp in (
             ("reality_tag", current["reality"] and bool(changed & (TRANSPORT_KEYS - {"direct_xhttp_path"})), False),
@@ -165,6 +185,31 @@ def apply_config(
             _sync_cdn(inbound, backend)
             changes.append(inbound)
 
+    role_update = None
+    transit = None
+    if apply_role:
+        assert api is not None
+        inputs = load_role_inputs(desired)
+        if role == "transit":
+            transit = prepare_transit(directory, desired, inputs, api, force=force_role_conflicts)
+            role_update = transit.update
+        else:
+            role_update = prepare_role(
+                directory, desired, inputs, api, force=force_role_conflicts,
+                fresh=role == "none" and not (directory / ROLE_STATE_FILE).exists(),
+            )
+        if (
+            not changed and not role_update.changes_xray and not role_update.changes_settings
+            and role_update.previous == role_update.plan.state
+            and not (transit and transit.transition)
+        ):
+            if transit and not transit.exits:
+                verify_blocked(api, transit.tags)
+            if role != "none":
+                verify_running_xray(directory, role_update.plan.template, role=role)
+            print("Settings already match.")
+            return
+
     panel, subscription = desired["panel_domain"], desired["subscription_domain"]
     domains = [panel, subscription, *(item["origin"] for item in next_cdns.values())]
     check_dns(domains)
@@ -177,7 +222,27 @@ def apply_config(
     backup = backup_installation(directory)
     db_touched = False
     caddy_touched = False
+    configuration_touched = False
+    pending_timeout = None
+
+    def mark_database_write() -> None:
+        nonlocal db_touched
+        db_touched = True
+
     try:
+        if transit and (transit.transition or transit.update.changes_settings):
+            assert api is not None
+            try:
+                role_update = apply_transit(directory, api, transit, before_write=mark_database_write)
+            except TransitActivationTimeout as exc:
+                if not exc.refreshed_guard:
+                    raise
+                _panel_health(directory, current)
+                finish_role(directory, current, exc.pending)
+                pending_timeout = exc
+        if pending_timeout is not None:
+            print(f"Transit client traffic remains blocked. Backup: {backup}.")
+            raise pending_timeout
         if certificate_changed:
             issue_certificate(directory, panel, subscription, desired["email"])
         if caddy_changed:
@@ -198,15 +263,18 @@ def apply_config(
                 )
             finally:
                 new_config.unlink(missing_ok=True)
-        if api:
+        if api and (changes or added):
             for inbound in changes:
                 db_touched = True
                 api.call(f"panel/api/inbounds/update/{inbound['id']}", inbound)
             for port in sorted(added):
                 db_touched = True
                 api.call("panel/api/inbounds/add", _cdn(next_cdns[port], desired))
-            if db_touched:
-                api.call("panel/api/server/restartXrayService", {})
+            api.call("panel/api/server/restartXrayService", {})
+        if not transit and role_update and (role_update.changes_xray or role_update.changes_settings):
+            db_touched = True
+            assert api is not None
+            write_role(directory, api, role_update)
         if web_changed:
             compose(directory, "stop", "panel")
             db_touched = True
@@ -217,6 +285,7 @@ def apply_config(
                 subscription,
                 desired["subscription_port"],
                 tls_at_panel=not caddy,
+                subscription_enabled=None,
             )
             compose(directory, "up", "-d", "--no-deps", "panel")
         if caddy_changed:
@@ -226,20 +295,46 @@ def apply_config(
         _panel_health(directory, desired)
         if certificate_changed:
             install_renewal_timer(directory, panel)
-        atomic_write(directory / "config.yml", yaml.safe_dump(dict(desired), sort_keys=False).encode(), 0o600)
-    except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
+        if changed:
+            configuration_touched = True
+            atomic_write(directory / "config.yml", yaml.safe_dump(dict(desired), sort_keys=False).encode(), 0o600)
+        if role_update:
+            finish_role(directory, desired, role_update)
+    except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:
+        if failure is pending_timeout:
+            raise
         try:
-            if caddy_touched:
-                atomic_write(caddyfile, (backup / "Caddyfile").read_bytes(), 0o644)
-                _reload_caddy(directory)
-            if db_touched:
+            if role_update and (db_touched or caddy_touched or configuration_touched):
                 compose(directory, "stop", "panel")
-                database = directory / "db" / "x-ui.db"
-                for suffix in ("-wal", "-shm"):
-                    database.with_name(database.name + suffix).unlink(missing_ok=True)
-                atomic_write(database, (backup / "x-ui.db").read_bytes(), 0o600)
+                restore_snapshot(directory, backup)
+                if caddy_touched:
+                    _reload_caddy(directory)
                 compose(directory, "up", "-d", "--no-deps", "panel")
-        except (OSError, subprocess.CalledProcessError) as exc:
-            raise ValueError(f"Could not roll back. Backup: {backup}.") from exc
+                _panel_health(directory, current)
+                if role != "none":
+                    verify_restored_xray(directory, role)
+                print(f"Previous installation restored. Backup: {backup}.")
+            elif not role_update:
+                if db_touched:
+                    compose(directory, "stop", "panel")
+                    restore_snapshot(directory, backup)
+                    if caddy_touched:
+                        _reload_caddy(directory)
+                    compose(directory, "up", "-d", "--no-deps", "panel")
+                    _panel_health(directory, current)
+                elif caddy_touched:
+                    # Only Caddy changed: keep the running panel and its database.
+                    atomic_write(caddyfile, (backup / "Caddyfile").read_bytes(), 0o644)
+                    _reload_caddy(directory)
+                    _panel_health(directory, current)
+                if db_touched or caddy_touched:
+                    print(f"Previous installation restored. Backup: {backup}.")
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            # The operator needs both the original failure and the reason the rollback stopped.
+            applied = str(failure).rstrip(".") or type(failure).__name__
+            reason = str(exc).rstrip(".")
+            raise ValueError(
+                f"Could not roll back. Apply failed: {applied}. Rollback failed: {reason}. Backup: {backup}."
+            ) from exc
         raise
     print(f"Settings applied. Backup: {backup}. Refresh client subscriptions if their settings changed.")

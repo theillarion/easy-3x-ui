@@ -13,9 +13,11 @@ from pathlib import Path
 
 from setup3ui.host.commands import run
 from setup3ui.host.docker import docker, docker_user
-from setup3ui.host.files import check_root_owned_directory
+from setup3ui.host.files import atomic_write, check_root_owned_directory
+from setup3ui.panel.health import database_subscription_enabled
 
 DEFAULT_DIRECTORY = Path("/opt/3x-ui")
+ROLE_STATE_FILE = "role-state.json"
 
 
 @contextmanager
@@ -52,12 +54,13 @@ def grant_installation_access(directory: Path, configured_user: str | None) -> N
 
 
 def compose(
-    directory: Path, *args: str, capture: bool = False, timeout: float | None = None,
+    directory: Path, *args: str, capture: bool = False, timeout: float | None = None, input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run Compose for this installation."""
+    stdin = {"input_text": input_text} if input_text is not None else {}
     return docker(
         "compose", "--project-directory", str(directory), "-f", str(directory / "compose.yml"), *args,
-        capture=capture, timeout=timeout,
+        capture=capture, timeout=timeout, **stdin,
     )
 
 
@@ -80,6 +83,9 @@ def show_status(directory: Path, https: str) -> None:
     if not rows:
         print("No inbounds.")
     for label, prefix, path_key in (("Panel", "web", "webBasePath"), ("Subscription", "sub", "subPath")):
+        if prefix == "sub" and not database_subscription_enabled(web):
+            print("Local subscriptions are disabled.")
+            continue
         if web.get(prefix + "Domain") and web.get(path_key):
             port = ":" + web[prefix + "Port"] if https == "certbot" and web.get(prefix + "Port") else ""
             print(f"{label}: https://{web[prefix + 'Domain']}{port}{web[path_key]}")
@@ -111,6 +117,9 @@ def backup_installation(directory: Path) -> Path:
                     raise ValueError("Could not verify the database backup.")
             for name in ("config.yml", "compose.yml"):
                 shutil.copyfile(directory / name, staging / name)
+            role_state = directory / ROLE_STATE_FILE
+            if role_state.is_file():
+                shutil.copyfile(role_state, staging / ROLE_STATE_FILE)
             caddyfile = directory / "caddy-config" / "Caddyfile"
             if caddyfile.is_file():
                 shutil.copyfile(caddyfile, staging / "Caddyfile")
@@ -120,3 +129,32 @@ def backup_installation(directory: Path) -> Path:
     except sqlite3.Error as exc:
         raise ValueError(f"Could not back up the database: {exc}") from exc
     return target
+
+
+def restore_snapshot(directory: Path, backup: Path) -> None:
+    """Restore the managed files of a snapshot with the panel already stopped."""
+    database = directory / "db" / "x-ui.db"
+    for suffix in ("-wal", "-shm", "-journal"):
+        database.with_name(database.name + suffix).unlink(missing_ok=True)
+    atomic_write(database, (backup / "x-ui.db").read_bytes(), 0o600)
+    for name in ("config.yml", "compose.yml"):
+        path = directory / name
+        content = (backup / name).read_bytes()
+        if path.read_bytes() != content:
+            atomic_write(path, content, 0o600)
+    caddyfile = directory / "caddy-config" / "Caddyfile"
+    if (backup / "Caddyfile").is_file():
+        content = (backup / "Caddyfile").read_bytes()
+        if not caddyfile.is_file() or caddyfile.read_bytes() != content:
+            atomic_write(caddyfile, content, 0o644)
+    restore_role_state(directory, backup)
+
+
+def restore_role_state(directory: Path, backup: Path) -> None:
+    """Restore the previous ownership record, or clear it when the snapshot had none."""
+    path = directory / ROLE_STATE_FILE
+    saved = backup / ROLE_STATE_FILE
+    if saved.is_file():
+        atomic_write(path, saved.read_bytes(), 0o600)
+    else:
+        path.unlink(missing_ok=True)

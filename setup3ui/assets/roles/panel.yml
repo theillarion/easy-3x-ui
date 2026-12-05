@@ -1,0 +1,14 @@
+https: caddy
+panel_port: 2053
+subscription_port: 2096
+reality: false
+direct_xhttp: false
+cdn: []
+subscription_enabled: true
+panel:
+  sub_json_enable: true
+  sub_json_routing_rules: presets/panel/subjson-routing.json
+  sub_json_dns: ""
+nftguard:
+  enabled: true
+  enable_vk_output: false

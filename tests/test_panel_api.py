@@ -4,8 +4,9 @@ import http.client
 import json
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
-from setup3ui.panel.api import PanelAPI, _LoopbackHTTPS
+from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable, _LoopbackHTTPS
 
 
 class PanelApiTests(TestCase):
@@ -83,6 +84,49 @@ class PanelApiTests(TestCase):
         with self.assertRaisesRegex(ValueError, "did not return a CSRF token"):
             self.api.login("fixture", "test-password")
         self.assertEqual(self.connection.request.call_count, 1)
+
+    def test_xray_form_and_sensitive_errors(self) -> None:
+        self.connection.getresponse.return_value = self.response({"success": False, "msg": "fixture secret"})
+        with self.assertRaisesRegex(ValueError, r"^3x-ui rejected panel/api/xray/update\.$"):
+            self.api.call(
+                "panel/api/xray/update", {"xraySetting": '{"dns":{}}', "outboundTestUrl": "https://example.org/?a=1"},
+                form=True, sensitive=True,
+            )
+        _, _, body, headers = self.connection.request.call_args.args
+        self.assertEqual(headers["Content-Type"], "application/x-www-form-urlencoded")
+        self.assertEqual(parse_qs(body.decode()), {
+            "xraySetting": ['{"dns":{}}'], "outboundTestUrl": ["https://example.org/?a=1"],
+        })
+        self.connection.getresponse.side_effect = TimeoutError("fixture secret")
+        with self.assertRaisesRegex(PanelResponseUnavailable, r"Could not read the 3x-ui response"):
+            self.api.call("panel/api/xray/update", {}, form=True, sensitive=True)
+
+
+    def test_non_utf8_write_reply_is_ambiguous_and_structured_rejection_is_definite(self) -> None:
+        invalid = self.response(None)
+        invalid.read.return_value = b"\xff\xff"
+        self.connection.getresponse.return_value = invalid
+        with self.assertRaises(PanelResponseUnavailable):
+            self.api.call("panel/api/xray/update", {}, write=True)
+        self.connection.getresponse.return_value = self.response({"success": False}, status=502)
+        with self.assertRaises(ValueError) as error:
+            self.api.call("panel/api/xray/update", {}, write=True)
+        self.assertNotIsInstance(error.exception, PanelResponseUnavailable)
+        self.connection.getresponse.return_value = self.response({}, status=504)
+        with self.assertRaises(ValueError) as error:
+            self.api.call("panel/api/xray/")
+        self.assertNotIsInstance(error.exception, PanelResponseUnavailable)
+
+    def test_deeply_nested_reply_is_ambiguous_instead_of_escaping(self) -> None:
+        nested = self.response(None)
+        nested.read.return_value = b"[" * 200000 + b"]" * 200000
+        self.connection.getresponse.return_value = nested
+        # An escaped RecursionError would skip the readback and the rollback of an already sent write.
+        with self.assertRaisesRegex(PanelResponseUnavailable, "Could not read the 3x-ui response"):
+            self.api.call("panel/api/xray/update", {}, write=True)
+        with self.assertRaises(PanelResponseUnavailable):
+            self.api.call("panel/api/xray/")
+
 
 
 class PanelTlsConnectionTests(TestCase):

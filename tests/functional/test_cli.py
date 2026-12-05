@@ -9,12 +9,13 @@ import pty
 import select
 import shutil
 import signal
+import sqlite3
 import ssl
 import stat
 import subprocess
 import tarfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,11 @@ from time import monotonic
 from unittest import TestCase
 
 import yaml
+
+from setup3ui import ASSETS
+from setup3ui.config import read_config
+from setup3ui.panel.role_state import plan_role
+from setup3ui.panel.roles import load_role_inputs
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,6 +69,97 @@ class CliTests(TestCase):
         compose = yaml.safe_load(result.stdout)
         self.assertIn("certbot", compose["services"])
         self.assertEqual(compose["services"]["panel"]["network_mode"], "host")
+
+    def test_role_render_is_read_only_and_masks_exit_credentials(self) -> None:
+        destination = self.root / "uninstalled"
+        outbound = self.root / "exit.json"
+        secret = "fixture-only-outbound-secret"
+        outbound.write_text(json.dumps({
+            "tag": "fixture-exit", "protocol": "vless", "settings": {"id": secret},
+        }), encoding="utf-8")
+        self.config.write_text(yaml.safe_dump({
+            "role": "transit", "domain": "example.org", "email": "ops@example.org",
+            "install_dir": str(destination), "transit": {"outbound_files": [str(outbound)]},
+        }), encoding="utf-8")
+        originals = {path: path.read_bytes() for path in self.root.iterdir()}
+        launcher = ROOT / "setup-3x-ui"
+        validation = self.run_cli(launcher, "validate")
+        self.assertEqual(validation.returncode, 0, validation.stderr)
+        self.assertEqual(json.loads(validation.stdout)["https"], "caddy")
+        preview = self.run_cli(launcher, "render")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        template = json.loads(preview.stdout)
+        self.assertEqual(template["routing"]["rules"][-1]["balancerTag"], "proxy")
+        self.assertIn("fixture-exit", preview.stdout)
+        self.assertNotIn(secret, preview.stdout + preview.stderr)
+        compose = self.run_cli(launcher, "render-compose")
+        self.assertEqual(compose.returncode, 0, compose.stderr)
+        self.assertIn("caddy", yaml.safe_load(compose.stdout)["services"])
+        self.assertCountEqual(self.root.iterdir(), originals)
+        for path, content in originals.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        outbound.write_text('{"settings": "' + secret, encoding="utf-8")
+        for action in ("validate", "render"):
+            failed = self.run_cli(launcher, action)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("transit.outbound_files[0]", failed.stderr)
+            self.assertNotIn(secret, failed.stdout + failed.stderr)
+            self.assertFalse(destination.exists())
+
+    def test_live_role_render_reads_installed_context_without_writing(self) -> None:
+        destination = self.root / "installed"
+        database = destination / "db" / "x-ui.db"
+        database.parent.mkdir(parents=True)
+        for name in ("roles", "presets"):
+            shutil.copytree(ASSETS / name, destination / name)
+        raw = {"role": "exit", "domain": "example.org", "email": "ops@example.org", "install_dir": str(destination)}
+        self.config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        saved_config = destination / "config.yml"
+        saved_config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        config = read_config(self.config, False)
+        template = json.loads((ASSETS / "xray-default.json").read_text())
+        template["outbounds"].append({
+            "tag": "manual-kz", "protocol": "freedom", "settings": {"id": "fixture-only-credential"},
+        })
+        socks_password = "fixture-socks-password"
+        template["inbounds"].append({
+            "tag": "manual-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 1080,
+            "settings": {"auth": "password", "accounts": [{"user": "fixture-user", "pass": socks_password}]},
+        })
+        manual = {"type": "field", "inboundTag": ["DIRECT3"], "outboundTag": "manual-kz"}
+        template["routing"]["rules"].append(manual)
+        plan = plan_role(config, load_role_inputs(config), template, {"subEnable": True}, {}, fresh=True)
+        plan.template["routing"]["rules"][3]["outboundTag"] = "direct"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            connection.execute("INSERT INTO settings VALUES ('xrayTemplateConfig', ?)", (json.dumps(plan.template),))
+        state = destination / "role-state.json"
+        state.write_text(json.dumps(plan.state), encoding="utf-8")
+        initial = {path: path.read_bytes() for path in (database, state, saved_config)}
+
+        launcher = ROOT / "setup-3x-ui"
+        denied = self.run_cli(launcher, "render", "--force")
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("Use --force-role-conflicts", denied.stderr)
+        preview = self.run_cli(launcher, "render", "--force-role-conflicts")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        rendered = json.loads(preview.stdout)
+        self.assertEqual(rendered["routing"]["rules"][-1], manual)
+        socks, = (inbound for inbound in rendered["inbounds"] if inbound["tag"] == "manual-socks")
+        self.assertEqual(socks["settings"]["accounts"], [{"user": "fixture-user", "pass": "[redacted]"}])
+        self.assertNotIn(socks_password, preview.stdout + preview.stderr + denied.stdout + denied.stderr)
+        self.assertNotIn("fixture-only-credential", preview.stdout + preview.stderr)
+        self.assertNotIn("fixture-only-credential", denied.stdout + denied.stderr)
+        for path, content in initial.items():
+            self.assertEqual(path.read_bytes(), content)
+
+        self.config.write_text(yaml.safe_dump(raw | {"role": "panel"}), encoding="utf-8")
+        rejected = self.run_cli(launcher, "install", "--force-role-conflicts")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("from exit to panel", rejected.stderr)
+        for path, content in initial.items():
+            self.assertEqual(path.read_bytes(), content)
 
     def test_bad_config_and_force(self) -> None:
         with self.config.open("a", encoding="utf-8") as file:
@@ -185,6 +282,7 @@ class CliTests(TestCase):
             expect("existing panel [install]:", "\n")
             expect("Installation directory [/opt/3x-ui]:", f"{root / 'missing' / 'panel'}\n")
             expect("The installation parent directory does not exist", f"{target}\n")
+            expect("Role (panel, transit, exit, or none) [none]:", "\n")
             expect("HTTPS with certbot or caddy", "caddy\n")
             expect("Main domain:", "example.org\n")
             expect("Panel domain", "\n")
@@ -263,6 +361,59 @@ class CliTests(TestCase):
             expect("existing panel [install]:", "\x03")
             finish(130)
         self.assertFalse(draft.exists())
+
+    def test_install_script_resumes_explicit_role_overrides(self) -> None:
+        temporary = TemporaryDirectory(dir="/var/lib")
+        self.addCleanup(temporary.cleanup)
+        state = Path(temporary.name) / "state"
+        target = Path(temporary.name) / "custom-panel"
+        override = self.root / "node.yml"
+        override.write_text(
+            "https: certbot\nnftguard:\n  enable_vk_output: false\nadmin_password: fixture-only-password\n",
+            encoding="utf-8",
+        )
+        (self.root / "sitecustomize.py").write_text(dedent(f"""
+            from pathlib import Path
+            from setup3ui import cli, install_draft
+
+            install_draft.STATE_DIRECTORY = Path({str(state)!r})
+            cli._managed_installation = lambda default: None
+        """), encoding="utf-8")
+        env = os.environ | {
+            "PYTHONPATH": f"{self.root}:{ROOT}", "SUDO_USER": "fixture", "TERM": "dumb",
+        }
+        with self.install_terminal(self.root, env) as (expect, finish):
+            expect("existing panel [install]:", "\n")
+            expect("Installation directory", f"{target}\n")
+            expect("Role (panel, transit, exit, or none)", "exit\n")
+            expect("Main domain:", "example.org\n")
+            expect("ACME contact email:", "ops@example.org\n")
+            expect("Direct XHTTP path, or generate", "\n")
+            expect("Start in dry-run mode", "y\n")
+            expect("IPv4 addresses/CIDRs", "192.0.2.8\n")
+            expect("IPv6 addresses/CIDRs", "-\n")
+            expect("Install with caddy?", "e\n")
+            expect("Node overrides YAML path", f"{override.name}\n")
+            expect("Install with certbot?", "n\n")
+            output = finish(0)
+        self.assertRegex(output, r"VK/MAX/OK output\s+Blocked")
+        self.assertRegex(output, r"VK/MAX/OK output\s+Allowed")
+        self.assertNotIn("fixture-only-password", output)
+        self.assertNotIn("Find REALITY SNI", output)
+        draft = state / "install-draft.json"
+        saved = draft.read_text(encoding="utf-8")
+        answers = json.loads(saved)["answers"]
+        self.assertEqual(answers["node_overrides_file"], str(override))
+        self.assertEqual(answers["nftguard.allow_cidrs"], "192.0.2.8/32")
+        self.assertNotIn("fixture-only-password", saved)
+        with self.install_terminal(Path(temporary.name), env) as (expect, finish):
+            expect("Continue the unfinished installation? [Y/n]", "y\n")
+            expect("Install with certbot?", "n\n")
+            resumed = finish(0)
+        self.assertRegex(resumed, r"VK/MAX/OK output\s+Allowed")
+        self.assertRegex(resumed, r"Scanner protection\s+Dry run")
+        self.assertNotIn("Node overrides YAML path", resumed)
+        self.assertFalse(target.exists())
 
     def test_install_script_runs_from_https(self) -> None:
         self.assertEqual(os.geteuid(), 0, "Run these tests in the Debian sandbox.")

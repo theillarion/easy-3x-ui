@@ -36,6 +36,29 @@ class InboundTemplateTests(TestCase):
         self.keys = keys.start()
         self.addCleanup(keys.stop)
 
+    def test_reality_templates_send_sniffing_to_panel(self) -> None:
+        config = validate_config(
+            self.config | {"reality": True, "direct_xhttp": True}
+        )
+        with redirect_stdout(StringIO()):
+            inbounds.create_inbounds(self.api, config, "fixture")
+
+        for call, network in zip(
+            self.api.call.call_args_list[:2], ("tcp", "xhttp"), strict=True
+        ):
+            endpoint, inbound = call.args
+            with self.subTest(network=network):
+                self.assertEqual(endpoint, "panel/api/inbounds/add")
+                self.assertEqual(inbound["streamSettings"]["network"], network)
+                self.assertEqual(
+                    inbound["sniffing"],
+                    {
+                        "enabled": True,
+                        "destOverride": ["http", "tls", "quic"],
+                        "routeOnly": True,
+                    },
+                )
+
     def test_direct_xhttp_uses_custom_fields_and_runtime_values(self) -> None:
         copy = self.directory / "custom.json"
         data = json.loads((ASSETS / "templates" / "direct-xhttp.json").read_text())

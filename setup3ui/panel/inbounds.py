@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +128,65 @@ def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any
     if "remark" in backend:
         inbound["remark"] = proxy["remark"] = backend["remark"]
     return inbound
+
+
+def _require_sniffing(tag: str, sniffing: object) -> None:
+    if isinstance(sniffing, str):
+        try:
+            sniffing = json.loads(sniffing)
+        except ValueError:
+            sniffing = None
+    options = sniffing.get("destOverride") if isinstance(sniffing, dict) else None
+    if (
+        not isinstance(sniffing, dict) or sniffing.get("enabled") is not True
+        or not isinstance(options, list) or not all(isinstance(item, str) for item in options)
+        or not {"http", "tls", "quic"}.issubset(options)
+    ):
+        raise ValueError(f"Transit client inbound {tag!r} must enable sniffing for http, tls and quic.")
+
+
+def configured_inbound_tags(config: Mapping[str, Any], *, verify_sniffing: bool = False) -> list[str]:
+    """Return the tags that the configured transports will use before keys are generated."""
+    tags = []
+    for name, xhttp in (("reality", False), ("direct_xhttp", True)):
+        if config[name]:
+            tags.append(config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)))
+            if verify_sniffing:
+                template = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
+                _require_sniffing(tags[-1], template.get("sniffing"))
+    for backend in config["cdn"]:
+        inbound = _cdn(backend, config)
+        tags.append(inbound["tag"])
+        if verify_sniffing:
+            _require_sniffing(inbound["tag"], inbound.get("sniffing"))
+    return tags
+
+
+def verify_transit_inbounds(
+    inbounds: object, tags: Sequence[str], *, require_expected: bool = True,
+) -> list[str]:
+    """Find all enabled local client tags and verify that their sniffing is complete."""
+    if not isinstance(inbounds, list):
+        raise ValueError("3x-ui did not return its inbounds.")
+    local = {}
+    for entry in inbounds:
+        if not isinstance(entry, dict):
+            raise ValueError("3x-ui returned an invalid inbound.")
+        if entry.get("enable") is not True or entry.get("nodeId") is not None:
+            continue
+        tag = entry.get("tag")
+        if not isinstance(tag, str) or not tag:
+            raise ValueError("3x-ui returned an enabled local inbound without a tag.")
+        if tag == "api" and entry.get("protocol") in {"tunnel", "dokodemo-door"}:
+            continue
+        if tag == "api" or tag in local:
+            raise ValueError(f"Transit client inbound {tag!r} has a reserved or duplicate tag.")
+        _require_sniffing(tag, entry.get("sniffing"))
+        local[tag] = entry
+    for tag in tags:
+        if tag == "api" or (require_expected and tag not in local):
+            raise ValueError(f"Transit client inbound {tag!r} is missing, disabled or remote.")
+    return list(dict.fromkeys([*tags, *sorted(local)]))
 
 
 def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> None:
