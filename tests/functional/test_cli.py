@@ -138,6 +138,46 @@ class CliTests(TestCase):
             exit_template["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
             "ForceIPv4v6",
         )
+        self.assertIn("warp", [o["tag"] for o in exit_template["outbounds"]])
+        self.assertNotIn("placeholder-warp-secret-key", exit_preview.stdout + exit_preview.stderr)
+
+        warp_file = self.root / "warp-outbound.json"
+        warp_secret = "cli-fixture-warp-secret-key"
+        warp_file.write_text(json.dumps({
+            "tag": "warp", "protocol": "wireguard",
+            "settings": {
+                "secretKey": warp_secret,
+                "address": ["172.16.0.2/32"],
+                "reserved": [9, 8, 7],
+                "peers": [{"publicKey": "cli-fixture-pub", "endpoint": "engage.cloudflareclient.com:2408"}],
+            },
+        }), encoding="utf-8")
+        os.chmod(warp_file, 0o600)
+        self.config.write_text(yaml.safe_dump({
+            "role": "exit", "domain": "en1.example.org", "email": "ops@example.org",
+            "install_dir": str(destination), "warp_outbound_file": str(warp_file),
+        }), encoding="utf-8")
+        exit_file_preview = self.run_cli(launcher, "render")
+        self.assertEqual(exit_file_preview.returncode, 0, exit_file_preview.stderr)
+        self.assertNotIn(warp_secret, exit_file_preview.stdout + exit_file_preview.stderr)
+
+        warp_exit_outbound = self.root / "ru1-warp.json"
+        warp_exit_outbound.write_text(json.dumps({
+            "tag": "ru1-warp", "protocol": "vless", "settings": {"id": "fixture-warp-exit-secret"},
+        }), encoding="utf-8")
+        self.config.write_text(yaml.safe_dump({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "install_dir": str(destination),
+            "transit": {"outbound_files": [str(outbound)], "warp_outbound_files": [str(warp_exit_outbound)]},
+        }), encoding="utf-8")
+        transit_warp_preview = self.run_cli(launcher, "render")
+        self.assertEqual(transit_warp_preview.returncode, 0, transit_warp_preview.stderr)
+        self.assertIn("proxy-warp", transit_warp_preview.stdout)
+        self.assertNotIn("fixture-warp-exit-secret", transit_warp_preview.stdout + transit_warp_preview.stderr)
+        transit_warp_caddy = self.run_cli(launcher, "render-caddy")
+        self.assertEqual(transit_warp_caddy.returncode, 0, transit_warp_caddy.stderr)
+        self.assertIn("@reality_warp tls sni warp.ru1.example.org", transit_warp_caddy.stdout)
+        self.assertIn("https://warp.ru1.example.org:9444 {", transit_warp_caddy.stdout)
         self.config.write_text(yaml.safe_dump({
             "role": "transit", "domain": "example.org", "email": "ops@example.org",
             "install_dir": str(destination), "transit": {"outbound_files": [str(outbound)]},
@@ -189,7 +229,7 @@ class CliTests(TestCase):
         preview = self.run_cli(launcher, "render", "--force-role-conflicts")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         rendered = json.loads(preview.stdout)
-        self.assertEqual(rendered["routing"]["rules"][-1], manual)
+        self.assertIn(manual, rendered["routing"]["rules"])
         socks, = (inbound for inbound in rendered["inbounds"] if inbound["tag"] == "manual-socks")
         self.assertEqual(socks["settings"]["accounts"], [{"user": "fixture-user", "pass": "[redacted]"}])
         self.assertNotIn(socks_password, preview.stdout + preview.stderr + denied.stdout + denied.stderr)

@@ -147,7 +147,7 @@ class RoleApplyTest(TestCase):
     def config(self, role: str, **overrides) -> dict:
         config = validate_config({
             "role": role, "domain": "example.org", "email": "ops@example.org", "install_dir": str(self.directory),
-        } | ({"reality": False, "direct_xhttp": False} if role == "exit" else {}) | overrides)
+        } | ({"reality": False, "direct_xhttp": False, "warp": False} if role == "exit" else {}) | overrides)
         return config
 
     def with_settings(self, config: dict, **settings) -> dict:

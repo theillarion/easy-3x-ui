@@ -253,14 +253,24 @@ def prepare_client(
     return ClientUpdate(name, ids, client, export, "" if flow == "none" else flow, bindings <= xhttp_ids)
 
 
+def _has_service_client(config: Mapping[str, Any], field: str) -> bool:
+    return bool(config.get(field) and (config["reality"] or config["direct_xhttp"] or config["cdn"]))
+
+
 def has_exit_client(config: Mapping[str, Any]) -> bool:
     """Return whether the exit has a service client and a configured transport."""
-    return bool(config.get("exit_client") and (config["reality"] or config["direct_xhttp"] or config["cdn"]))
+    return _has_service_client(config, "exit_client")
 
 
-def prepare_exit_client(api: PanelAPI, directory: Path, config: Mapping[str, Any]) -> ClientUpdate:
-    """Plan a service client on local inbounds and an export under the installation."""
-    options = config["exit_client"]
+def has_warp_exit_client(config: Mapping[str, Any]) -> bool:
+    """Return whether the exit has a WARP service client and a configured transport."""
+    return bool(config.get("warp")) and _has_service_client(config, "warp_exit_client")
+
+
+def _prepare_service_client(
+    api: PanelAPI, directory: Path, config: Mapping[str, Any], field: str,
+) -> ClientUpdate:
+    options = config[field]
     path = directory / "outbounds" / options["export_outbound"]
     if path.parent.exists() or path.parent.is_symlink():
         if path.parent.is_symlink():
@@ -271,3 +281,13 @@ def prepare_exit_client(api: PanelAPI, directory: Path, config: Mapping[str, Any
         api, config, options["name"], options["inbounds"], export_path=path,
         export_tag=None if inbound == "auto" else inbound, local=True, flow=options.get("flow", VISION),
     )
+
+
+def prepare_exit_client(api: PanelAPI, directory: Path, config: Mapping[str, Any]) -> ClientUpdate:
+    """Plan a service client on local inbounds and an export under the installation."""
+    return _prepare_service_client(api, directory, config, "exit_client")
+
+
+def prepare_warp_exit_client(api: PanelAPI, directory: Path, config: Mapping[str, Any]) -> ClientUpdate:
+    """Plan the WARP service client on local inbounds and export its outbound under the installation."""
+    return _prepare_service_client(api, directory, config, "warp_exit_client")

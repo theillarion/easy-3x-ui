@@ -66,11 +66,25 @@ OPTIONAL_FIELDS = {
     "direct_xhttp_address",
     "subscription_hosts",
     "panel_nodes",
+    "warp",
+    "warp_outbound_file",
+    "warp_endpoint",
+    "warp_exit_client",
+    "warp_inbound",
+    "warp_domain",
+    "warp_backend_port",
+    "warp_local_target_port",
+    "warp_remark",
+    "warp_tag",
+    "warp_address",
 }
 ROLES = ("none", "panel", "transit", "exit")
 REALITY_SNI_MODES = ("local", "external")
 DEFAULT_LOCAL_TARGET_PORT = 9443
-TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files"}
+DEFAULT_WARP_BACKEND_PORT = 8445
+DEFAULT_WARP_LOCAL_TARGET_PORT = 9444
+DEFAULT_WARP_REMARK = "🇪🇺 AUTO WARP сервер"
+TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files", "warp_outbound_files"}
 INBOUND_TEMPLATES = {"reality", "direct_xhttp", "selectel", "yandex"}
 CDN_FIELDS = {"provider", "edge", "path", "port", "remark", "origin", "tag"}
 AUTH_FIELDS = {"admin_username", "admin_password"}
@@ -168,8 +182,8 @@ def role_defaults(role: str, directory: Path) -> dict[str, Any]:
         bundled = role_profile(role, ASSETS)
         fields = ["reality_remark", "direct_xhttp_remark"]
         if role == "exit":
-            fields.append("exit_client")
-        profile = {key: bundled[key] for key in fields} | profile
+            fields.extend(["exit_client", "warp", "warp_endpoint", "warp_exit_client"])
+        profile = {key: bundled[key] for key in fields if key in bundled} | profile
     return {key: value for key, value in profile.items() if key not in {"routing_file", "dns_file"}}
 
 
@@ -198,7 +212,9 @@ def validate_config(
     if "docker_user" in config:
         user = config["docker_user"]
         validate_docker_user(user)
-    for field in AUTH_FIELDS | {"reality_tag", "direct_xhttp_tag", "reality_remark", "direct_xhttp_remark"}:
+    for field in AUTH_FIELDS | {
+        "reality_tag", "direct_xhttp_tag", "reality_remark", "direct_xhttp_remark", "warp_tag", "warp_remark",
+    }:
         if field in config:
             value = config[field]
             if not isinstance(value, str) or not value.strip() or any(c in value for c in "\0\r\n"):
@@ -233,7 +249,7 @@ def validate_config(
     if config["cdn"] and config["https"] != "caddy":
         raise ValueError("CDN backends require Caddy.")
     config["cdn"] = _read_cdns(config, force)
-    _validate_role(config, force, restoring=restoring or backup is not None)
+    _validate_role(config, force, restoring=restoring or backup is not None, explicit=explicit)
     _validate_reality_sni_mode(config, explicit, restoring=restoring or backup is not None)
     if not is_local_reality(config):
         _validate_sni_options(config)
@@ -249,6 +265,8 @@ def validate_config(
                 web_names.add(config["domain"])
             if web_names.intersection(sni_names):
                 raise ValueError("REALITY SNI names must differ from the Caddy site names.")
+            if has_warp_inbound(config) and config["warp_domain"] in sni_names:
+                raise ValueError("warp_domain must differ from reality_sni.")
         if "reality_target" in config:
             target = config["reality_target"]
             if not isinstance(target, str) or ":" not in target:
@@ -264,12 +282,20 @@ def validate_config(
     if config["direct_xhttp"] or "direct_xhttp_address" in config:
         address = config.get("direct_xhttp_address", config.get("reality_address") or config.get("domain"))
         config["direct_xhttp_address"] = _hostname(address or config["panel_domain"], "direct_xhttp_address")
+    if has_warp_inbound(config):
+        address = config.get("warp_address", config.get("reality_address") or config.get("domain"))
+        config["warp_address"] = _hostname(address, "warp_address")
     if "subscription_hosts" in config:
         config["subscription_hosts"] = _subscription_hosts(config, force)
     if "panel_nodes" in config:
         config["panel_nodes"] = _panel_nodes(config, force)
     port_plan(config)
     return config
+
+
+def has_warp_inbound(config: Mapping[str, Any]) -> bool:
+    """Return whether transit exposes a dedicated AUTO WARP client inbound."""
+    return config.get("role") == "transit" and bool(config.get("warp_inbound"))
 
 
 def is_local_reality(config: Mapping[str, Any]) -> bool:
@@ -350,7 +376,9 @@ def _absolute_file(value: object, field: str) -> None:
         raise ValueError(f"{field} must be an absolute path.")
 
 
-def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> None:
+def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, explicit: Mapping[str, Any]) -> None:
+    from setup3ui.panel.warp import DEFAULT_WARP_ENDPOINT, validate_warp_endpoint
+
     role = config["role"]
     has_inbounds = config["reality"] or config["direct_xhttp"] or bool(config["cdn"])
     for field in ("routing_file", "dns_file"):
@@ -364,6 +392,43 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> N
         if role != "exit":
             raise ValueError("exit_client requires the exit role.")
         config["exit_client"] = _exit_client(config["exit_client"], force)
+    exit_warp_fields = ("warp", "warp_outbound_file", "warp_endpoint", "warp_exit_client")
+    if role != "exit":
+        for field in exit_warp_fields:
+            if field in config:
+                raise ValueError(f"{field} requires the exit role.")
+    else:
+        warp_enabled = config.setdefault("warp", True)
+        if type(warp_enabled) is not bool:
+            raise ValueError("warp must be true or false.")
+        config["warp_endpoint"] = validate_warp_endpoint(
+            config.get("warp_endpoint", DEFAULT_WARP_ENDPOINT), "warp_endpoint",
+        )
+        if "warp_outbound_file" in config:
+            _absolute_file(config["warp_outbound_file"], "warp_outbound_file")
+            if not warp_enabled:
+                raise ValueError("warp_outbound_file requires warp: true.")
+        if not warp_enabled:
+            if "warp_exit_client" in explicit and explicit["warp_exit_client"] is not False:
+                raise ValueError("warp_exit_client requires warp: true.")
+            config["warp_exit_client"] = False
+        elif "warp_exit_client" in config:
+            config["warp_exit_client"] = _exit_client(
+                config["warp_exit_client"], force, field_label="warp_exit_client",
+            )
+            if isinstance(config.get("exit_client"), dict) and isinstance(config["warp_exit_client"], dict):
+                if config["exit_client"]["name"].casefold() == config["warp_exit_client"]["name"].casefold():
+                    raise ValueError("exit_client.name and warp_exit_client.name must be different.")
+                if config["exit_client"]["export_outbound"] == config["warp_exit_client"]["export_outbound"]:
+                    raise ValueError("exit_client.export_outbound and warp_exit_client.export_outbound must be different.")
+    transit_warp_fields = (
+        "warp_inbound", "warp_domain", "warp_backend_port", "warp_local_target_port",
+        "warp_remark", "warp_tag", "warp_address",
+    )
+    if role != "transit":
+        for field in transit_warp_fields:
+            if field in config:
+                raise ValueError(f"{field} requires the transit role.")
     if role == "panel" and has_inbounds:
         raise ValueError("The panel role does not support client transports.")
     if role == "transit":
@@ -381,40 +446,80 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> N
             raise ValueError("transit.outbound_files must be a list of absolute paths.")
         for path in files:
             _absolute_file(path, "transit.outbound_files")
-        if not files and not (transit["allow_pending_exits"] or restoring):
+        warp_files = transit.setdefault("warp_outbound_files", [])
+        if not isinstance(warp_files, list):
+            raise ValueError("transit.warp_outbound_files must be a list of absolute paths.")
+        for path in warp_files:
+            _absolute_file(path, "transit.warp_outbound_files")
+        if "warp_inbound" in explicit:
+            if type(explicit["warp_inbound"]) is not bool:
+                raise ValueError("warp_inbound must be true or false.")
+            if not explicit["warp_inbound"] and warp_files:
+                raise ValueError("transit.warp_outbound_files requires warp_inbound: true.")
+            config["warp_inbound"] = explicit["warp_inbound"]
+        else:
+            config["warp_inbound"] = bool(warp_files)
+        if config["warp_inbound"]:
+            if config["https"] != "caddy" or not config["reality"]:
+                raise ValueError("warp_inbound requires role: transit with https: caddy and reality: true.")
+            if "warp_domain" in config:
+                config["warp_domain"] = _hostname(config["warp_domain"], "warp_domain")
+            elif "domain" in config:
+                config["warp_domain"] = f"warp.{config['domain']}"
+            else:
+                raise ValueError("warp_inbound requires domain or warp_domain.")
+            reserved = {
+                config.get("domain"),
+                config["panel_domain"],
+                config["subscription_domain"],
+                *(backend["origin"] for backend in config["cdn"]),
+            }
+            if config["warp_domain"] in reserved:
+                raise ValueError(
+                    "warp_domain must differ from domain, panel_domain, subscription_domain, and CDN origin domains."
+                )
+            config.setdefault("warp_backend_port", DEFAULT_WARP_BACKEND_PORT)
+            config.setdefault("warp_local_target_port", DEFAULT_WARP_LOCAL_TARGET_PORT)
+            config.setdefault("warp_remark", DEFAULT_WARP_REMARK)
+        else:
+            for field in transit_warp_fields[1:]:
+                if field in explicit:
+                    raise ValueError(f"{field} requires warp_inbound: true.")
+                config.pop(field, None)
+        if not files and not warp_files and not (transit["allow_pending_exits"] or restoring):
             raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
 
 
-def _exit_client(raw: object, force: bool) -> dict[str, Any] | bool:
+def _exit_client(raw: object, force: bool, *, field_label: str = "exit_client") -> dict[str, Any] | bool:
     from setup3ui.panel.clients import CLIENT_NAME, FLOW_CHOICES, VISION, validate_selection
 
     if raw is False:
         return False
     fields = {"name", "inbounds", "flow", "export_inbound", "export_outbound"}
     if not isinstance(raw, dict):
-        raise ValueError("exit_client must be a mapping or false.")
-    options = _clean_fields(raw, fields, "exit_client", force)
+        raise ValueError(f"{field_label} must be a mapping or false.")
+    options = _clean_fields(raw, fields, field_label, force)
     if options.setdefault("flow", VISION) not in FLOW_CHOICES:
-        raise ValueError("exit_client.flow must be xtls-rprx-vision or none.")
+        raise ValueError(f"{field_label}.flow must be xtls-rprx-vision or none.")
     if not isinstance(name := options.get("name"), str) or not CLIENT_NAME.fullmatch(name):
-        raise ValueError("exit_client.name must be a valid VLESS client name.")
+        raise ValueError(f"{field_label}.name must be a valid VLESS client name.")
     tags = options.get("inbounds")
     if tags == "all":
         tags = ["all"]
     if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
-        raise ValueError("exit_client.inbounds must be all or a list of tags.")
+        raise ValueError(f"{field_label}.inbounds must be all or a list of tags.")
     try:
         validate_selection(tags)
     except ValueError as exc:
-        raise ValueError(f"exit_client.inbounds: {exc}") from exc
+        raise ValueError(f"{field_label}.inbounds: {exc}") from exc
     export = options.get("export_inbound")
     if not isinstance(export, str) or not export.strip() or any(char in export for char in "\0\r\n"):
-        raise ValueError("exit_client.export_inbound must be auto or an inbound tag.")
+        raise ValueError(f"{field_label}.export_inbound must be auto or an inbound tag.")
     if "all" not in tags and export != "auto" and export not in tags:
-        raise ValueError("exit_client.export_inbound must be included in exit_client.inbounds.")
+        raise ValueError(f"{field_label}.export_inbound must be included in {field_label}.inbounds.")
     filename = options.get("export_outbound")
     if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.json", filename):
-        raise ValueError("exit_client.export_outbound must be a JSON filename within outbounds/.")
+        raise ValueError(f"{field_label}.export_outbound must be a JSON filename within outbounds/.")
     return options | {"inbounds": tags}
 
 
@@ -590,7 +695,10 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
         label = f"subscription_hosts[{index}]"
         if not isinstance(value, dict):
             raise ValueError(f"{label} must be a mapping.")
-        item = _clean_fields(value, {"node", "address", "tcp_port", "xhttp_port", "tcp_inbound_port"}, label, force)
+        item = _clean_fields(
+            value, {"node", "address", "tcp_port", "xhttp_port", "tcp_inbound_port", "warp_inbound_port", "warp_port"},
+            label, force,
+        )
         node = item.get("node")
         if not isinstance(node, str) or not node.strip() or node in identities:
             raise ValueError(f"{label}.node must be a unique, non-empty node name.")
@@ -600,6 +708,14 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
             port = item.setdefault(key, default)
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError(f"{label}.{key} must be a port between 1 and 65535.")
+        if "warp_inbound_port" in item:
+            item.setdefault("warp_port", item["tcp_port"])
+            for key in ("warp_inbound_port", "warp_port"):
+                port = item[key]
+                if type(port) is not int or not 1 <= port <= 65535:
+                    raise ValueError(f"{label}.{key} must be a port between 1 and 65535.")
+        elif "warp_port" in item:
+            raise ValueError(f"{label}.warp_port requires {label}.warp_inbound_port.")
         hosts.append(item)
     return hosts
 
@@ -641,6 +757,9 @@ def port_plan(config: Mapping[str, Any]) -> dict[str, int]:
         ports["TCP REALITY"] = config["reality_backend_port" if caddy else "reality_port"]
     if is_local_reality(config):
         ports["REALITY local target"] = config["reality_local_target_port"]
+    if has_warp_inbound(config):
+        ports["WARP TCP REALITY"] = config["warp_backend_port"]
+        ports["WARP local target"] = config["warp_local_target_port"]
     if config["direct_xhttp"]:
         ports["Direct XHTTP REALITY"] = config["direct_xhttp_port"]
     ports.update({f"CDN {i + 1} backend": cdn["port"] for i, cdn in enumerate(config["cdn"])})

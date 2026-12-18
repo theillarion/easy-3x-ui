@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from setup3ui import ASSETS
-from setup3ui.config import reality_sni_names, reality_target_address
+from setup3ui.config import has_warp_inbound, reality_sni_names, reality_target_address
 from setup3ui.host.docker import docker
 from setup3ui.host.geo import country_flag
 from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
@@ -22,6 +22,11 @@ def default_reality_tag(config: Mapping[str, Any], *, xhttp: bool) -> str:
         return f"in-{config['direct_xhttp_port']}-xhttp"
     port = config["reality_backend_port" if config["https"] == "caddy" else "reality_port"]
     return f"in-{port}-tcp"
+
+
+def default_warp_tag(config: Mapping[str, Any]) -> str:
+    """Use the dedicated local TCP REALITY listener port for AUTO WARP."""
+    return f"in-{config['warp_backend_port']}-tcp-warp"
 
 
 def host_remark(address: str) -> str:
@@ -92,7 +97,18 @@ def _apply_role_sniffing(inbound: dict[str, Any], config: Mapping[str, Any]) -> 
     inbound["sniffing"] = sniffing
 
 
-def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str, Any]:
+def _reality(
+    image: str,
+    config: Mapping[str, Any],
+    *,
+    xhttp: bool,
+    names: Sequence[str] | None = None,
+    target: str | None = None,
+    port: int | None = None,
+    address: str | None = None,
+    remark: str | None = None,
+    tag: str | None = None,
+) -> dict[str, Any]:
     name = "direct_xhttp" if xhttp else "reality"
     inbound = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
     result = docker(
@@ -112,32 +128,52 @@ def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str,
     if not private or not public:
         raise ValueError("Xray did not return a usable REALITY key pair.")
     use_caddy = config["https"] == "caddy"
-    names = reality_sni_names(config)
-    port = config["direct_xhttp_port"] if xhttp else config["reality_backend_port" if use_caddy else "reality_port"]
+    effective_names = list(names) if names is not None else reality_sni_names(config)
+    effective_target = target if target is not None else reality_target_address(config)
+    effective_port = (
+        port
+        if port is not None
+        else (config["direct_xhttp_port"] if xhttp else config["reality_backend_port" if use_caddy else "reality_port"])
+    )
     stream = inbound["streamSettings"]
     reality = stream["realitySettings"]
     reality.update(
-        target=reality_target_address(config),
-        serverNames=names,
+        target=effective_target,
+        serverNames=effective_names,
         privateKey=private.group(1),
         shortIds=[secrets.token_hex(8) for _ in range(8)],
     )
-    reality["settings"].update(publicKey=public.group(1), serverName=names[0])
+    reality["settings"].update(publicKey=public.group(1), serverName=effective_names[0])
     stream.pop("externalProxy", None)
     if xhttp:
         stream["xhttpSettings"]["path"] = config["direct_xhttp_path"]
     elif use_caddy:
+        dest = address if address is not None else config["reality_address"]
         stream["externalProxy"] = [
-            {"dest": config["reality_address"], "port": 443, "forceTls": "same", "remark": host_remark(config["reality_address"])}
+            {"dest": dest, "port": 443, "forceTls": "same", "remark": host_remark(dest)}
         ]
     inbound.update(
-        remark=config.get(f"{name}_remark", inbound["remark"]),
-        tag=config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)),
+        remark=remark if remark is not None else config.get(f"{name}_remark", inbound["remark"]),
+        tag=tag if tag is not None else config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)),
         listen="127.0.0.1" if use_caddy and not xhttp else "",
-        port=port,
+        port=effective_port,
     )
     _apply_role_sniffing(inbound, config)
     return inbound
+
+
+def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
+    return _reality(
+        image,
+        config,
+        xhttp=False,
+        names=[config["warp_domain"]],
+        target=f"127.0.0.1:{config['warp_local_target_port']}",
+        port=config["warp_backend_port"],
+        address=config["warp_address"],
+        remark=config["warp_remark"],
+        tag=config.get("warp_tag", default_warp_tag(config)),
+    )
 
 
 def default_cdn_tag(backend: Mapping[str, Any]) -> str:
@@ -185,6 +221,11 @@ def configured_inbound_tags(config: Mapping[str, Any], *, verify_sniffing: bool 
             if verify_sniffing:
                 template = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
                 _require_sniffing(tags[-1], template.get("sniffing"))
+    if has_warp_inbound(config):
+        tags.append(config.get("warp_tag", default_warp_tag(config)))
+        if verify_sniffing:
+            template = _template("reality", config, network="tcp", security="reality")
+            _require_sniffing(tags[-1], template.get("sniffing"))
     for backend in config["cdn"]:
         inbound = _cdn(backend, config)
         tags.append(inbound["tag"])
@@ -300,6 +341,8 @@ def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> Non
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
             inbounds.append(_reality(image, config, xhttp=xhttp))
+    if has_warp_inbound(config):
+        inbounds.append(_warp_reality(image, config))
     inbounds.extend(_cdn(backend, config) for backend in config["cdn"])
     for inbound in inbounds:
         inbound["remark"] = inbound_remark(config, inbound["remark"], flags)

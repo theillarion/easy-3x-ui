@@ -16,6 +16,10 @@
 
 ## [Unreleased]
 
+### Добавлено
+
+- Маршрут через Cloudflare WARP по цепочке `client → RU (transit) → EN (exit) → WARP`: поддержка `warp`, `warp_outbound_file`, авторегистрации 3x-ui WARP, служебного клиента `ru1-warp`, выделенного инбаунда `AUTO WARP` на `:443` (`warp.<domain>`) с балансировщиком `proxy-warp` и привязки `subscription_hosts[].warp_inbound_port` (`F-004`).
+
 ### Изменено
 
 - Для роли `exit` выход `direct` (`freedom`) использует `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` при dual-stack `dns.json`, а управляемые инбаунды роли `exit` получают `sniffing.routeOnly: false` при установке и повторном применении (`F-003`).

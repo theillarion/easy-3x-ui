@@ -43,6 +43,8 @@ nftguard:
 # To use and check a manual name instead:
 # reality_sni_auto: false
 # reality_sni: [www.cloudflare.com]
+# warp: true
+# warp_outbound_file: /root/warp-outbound.json
 # inbound_templates:
 #   direct_xhttp: /etc/setup-3x-ui/templates/direct-xhttp.json
 cdn:

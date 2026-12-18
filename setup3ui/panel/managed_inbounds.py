@@ -65,10 +65,13 @@ def panel_host_changes(
         ]
         if len(matches) != 1 or type(matches[0].get("id")) is not int:
             raise ValueError(f"Expected one node named {host['node']} on the panel.")
-        for transport, inbound_port, public_port in (
+        endpoints = [
             ("tcp", host["tcp_inbound_port"], host["tcp_port"]),
             ("xhttp", host["xhttp_port"], host["xhttp_port"]),
-        ):
+        ]
+        if "warp_inbound_port" in host:
+            endpoints.append(("tcp", host["warp_inbound_port"], host["warp_port"]))
+        for transport, inbound_port, public_port in endpoints:
             inbound = listener(inbounds, inbound_port, transport, "reality", node=matches[0]["id"])
             change = prepare_host(api, inbound["id"], host["address"], public_port, xhttp=transport == "xhttp")
             if change:

@@ -12,7 +12,7 @@ from typing import Any
 from setup3ui import ASSETS
 from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
-from setup3ui.config import NFTGUARD_DEFAULTS, is_local_reality
+from setup3ui.config import NFTGUARD_DEFAULTS, has_warp_inbound, is_local_reality
 from setup3ui.deploy.caddy import prepare_caddy_image, render_caddy
 from setup3ui.deploy.compose import render_compose
 from setup3ui.deploy.managed import grant_installation_access
@@ -26,12 +26,14 @@ from setup3ui.host.preflight import check_host
 from setup3ui.host.reality import check_external_target_loop
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.bootstrap import credentials, initialize_database
-from setup3ui.panel.clients import has_exit_client, prepare_exit_client
+from setup3ui.panel.clients import (
+    has_exit_client, has_warp_exit_client, prepare_exit_client, prepare_warp_exit_client,
+)
 from setup3ui.panel.discovery import discover_panels, show_panels
 from setup3ui.panel.health import (
     database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
 )
-from setup3ui.panel.inbounds import create_inbounds, default_reality_tag
+from setup3ui.panel.inbounds import create_inbounds, default_reality_tag, default_warp_tag
 from setup3ui.panel.inbounds import write_host
 from setup3ui.panel.managed_inbounds import panel_host_changes
 from setup3ui.panel.nodes import apply_nodes, check_node_files, prepare_nodes
@@ -84,6 +86,8 @@ def _verify_endpoints(
         verify_local_reality_target(config["domain"], config["reality_local_target_port"], www_dir)
     elif use_caddy and config.get("role") == "transit" and "domain" in config:
         verify_https(config["domain"], 443, "/", {200})
+    if has_warp_inbound(config):
+        verify_local_reality_target(config["warp_domain"], config["warp_local_target_port"], www_dir)
 
 
 def install(
@@ -130,6 +134,8 @@ def install(
     domains.extend(item["origin"] for item in config["cdn"])
     if use_caddy and role == "transit" and "domain" in config:
         domains.append(config["domain"])
+    if has_warp_inbound(config):
+        domains.append(config["warp_domain"])
     check_dns(domains)
     if not is_local_reality(config) and (config["reality"] or config["direct_xhttp"]):
         check_external_target_loop(config)
@@ -222,6 +228,8 @@ def install(
                 if config[inbound]:
                     field = f"{inbound}_tag"
                     saved.setdefault(field, default_reality_tag(config, xhttp=inbound == "direct_xhttp"))
+            if has_warp_inbound(config):
+                saved.setdefault("warp_tag", default_warp_tag(config))
         atomic_write(directory / "config.yml", yaml.safe_dump(saved, sort_keys=False).encode(), 0o600)
         if guard["enabled"] and not guard["dry_run"]:
             atomic_write(directory / TABLE_MARKER, b"inet nftguard\n", 0o600)
@@ -279,6 +287,9 @@ def install(
         if source is None and has_exit_client(config):
             stage("Provision exit client")
             prepare_exit_client(api, directory, saved).apply(api)
+        if source is None and has_warp_exit_client(config):
+            stage("Provision WARP exit client")
+            prepare_warp_exit_client(api, directory, saved).apply(api)
         if not use_caddy:
             install_renewal_timer(directory, panel)
     except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:
@@ -299,7 +310,7 @@ def install(
     if role == "panel" and source is None:
         lines.append("Enable 2FA in the panel settings.")
     if role == "transit" and inputs is not None:
-        if activation_error is not None or not inputs.outbounds:
+        if activation_error is not None or not (inputs.outbounds or inputs.warp_outbounds):
             lines.append("Transit is waiting for an exit. Client traffic is blocked.")
         else:
             lines.append("Transit is active.")

@@ -9,11 +9,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlunsplit
 
+from setup3ui.config import has_warp_inbound
 from setup3ui.deploy.managed import ROLE_STATE_FILE
 from setup3ui.host.files import atomic_write
+from setup3ui.panel.inbounds import default_warp_tag
 from setup3ui.panel.roles import (
+    EXIT_WARP_ROUTE_TAG,
     ROLE_STRATEGIES,
     SYSTEM_RULES,
+    TRANSIT_WARP_BLOCK_TAG,
+    TRANSIT_WARP_ROUTE_TAG,
+    TRANSIT_WARP_RU_BLOCKED_TAG,
     RoleInputs,
     _route_target,
     _rule_conditions,
@@ -21,6 +27,8 @@ from setup3ui.panel.roles import (
     rule_digest,
     transit_block_rule,
     transit_route_rule,
+    transit_warp_block_rule,
+    transit_warp_route_rule,
     with_transit_block,
 )
 
@@ -34,6 +42,7 @@ ORDER_KEYS = ("manualOrder", "borrowedRules")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 TRANSIT_PHASE = "transitPhase"
 PROXY_KEY = "routing/balancers/proxy"
+PROXY_WARP_KEY = "routing/balancers/proxy-warp"
 
 
 @dataclass
@@ -226,6 +235,10 @@ def _transit_identity(prefix: str, tag: str) -> str:
     return prefix + rule_digest({"tag": tag})
 
 
+WARP_OUTBOUND_KEY = _transit_identity("outbounds/", "warp")
+EXIT_WARP_ROUTE_KEY = RULE_PREFIX + rule_digest({"tag": EXIT_WARP_ROUTE_TAG})
+
+
 def _observed_transit_objects(template: Mapping[str, Any]) -> dict[str, Any]:
     objects = {
         _transit_identity("outbounds/", item["tag"]): item
@@ -234,6 +247,8 @@ def _observed_transit_objects(template: Mapping[str, Any]) -> dict[str, Any]:
     for balancer in template.get("routing", {}).get("balancers", []):
         if balancer.get("tag") == "proxy":
             objects[PROXY_KEY] = balancer
+        elif balancer.get("tag") == "proxy-warp":
+            objects[PROXY_WARP_KEY] = balancer
     for selector in (template.get("observatory") or {}).get("subjectSelector", []):
         objects[_transit_identity("observatory/subjects/", selector)] = selector
     return objects
@@ -245,8 +260,11 @@ def _remove_owned_transit_objects(template: dict[str, Any], owned: Mapping[str, 
         if _transit_identity("outbounds/", item.get("tag", "")) not in owned
     ]
     routing = template["routing"]
-    if PROXY_KEY in owned:
-        routing["balancers"] = [item for item in routing.get("balancers", []) if item.get("tag") != "proxy"]
+    removed_balancers = {tag for key, tag in ((PROXY_KEY, "proxy"), (PROXY_WARP_KEY, "proxy-warp")) if key in owned}
+    if removed_balancers:
+        routing["balancers"] = [
+            item for item in routing.get("balancers", []) if item.get("tag") not in removed_balancers
+        ]
     observatory = template.get("observatory")
     if observatory is not None:
         observatory["subjectSelector"] = [
@@ -365,23 +383,40 @@ def plan_role(
         dns_after = _dns_objects(inputs.dns)
         transit_keys = set()
         if role == "transit":
-            block = transit_block_rule(client_tags)
-            active = transit_route_rule(client_tags)
-            generated = {_rule_key(block), _rule_key(active)}
+            warp_tag = (config.get("warp_tag") or default_warp_tag(config)) if has_warp_inbound(config) else None
+            regular_tags = [tag for tag in client_tags if tag != warp_tag]
+            block = transit_block_rule(regular_tags) if regular_tags else None
+            active = transit_route_rule(regular_tags) if regular_tags else None
+            generated = {
+                key for key in (
+                    _rule_key(block) if block else "",
+                    _rule_key(active) if active else "",
+                    _rule_key(transit_warp_block_rule(warp_tag)) if warp_tag else "",
+                    _rule_key(transit_warp_route_rule(warp_tag)) if warp_tag else "",
+                )
+                if key
+            }
+            for key, rule in actual_rules.items():
+                rule_tag = rule.get("ruleTag", "")
+                if isinstance(rule_tag, str) and rule_tag.startswith(TRANSIT_WARP_RU_BLOCKED_TAG):
+                    generated.add(key)
             for key in actual_rules.keys() & generated:
                 previously_managed.add(rule_digest(actual_rules[key]))
                 before[key] = actual_rules[key]
             before[RULE_ORDER] = [key for key in actual_rules if key in keys or key in owned or key in generated]
-            if not inputs.outbounds and (
+            if not (inputs.outbounds or inputs.warp_outbounds) and (
                 previous.get(TRANSIT_PHASE) == "active"
-                or (_rule_key(active) in actual_rules and _rule_key(block) not in actual_rules)
+                or (active and _rule_key(active) in actual_rules and _rule_key(block) not in actual_rules)
             ):
                 raise ValueError("An active transit requires at least one outbound file.")
-            if not inputs.outbounds:
+            if not (inputs.outbounds or inputs.warp_outbounds):
                 dns_after = {}
             else:
-                transit_keys = {PROXY_KEY}
-                for outbound in inputs.outbounds:
+                if inputs.outbounds:
+                    transit_keys.add(PROXY_KEY)
+                if inputs.warp_outbounds:
+                    transit_keys.add(PROXY_WARP_KEY)
+                for outbound in [*inputs.outbounds, *inputs.warp_outbounds]:
                     transit_keys.update({
                         _transit_identity("outbounds/", outbound["tag"]),
                         _transit_identity("observatory/subjects/", outbound["tag"]),
@@ -395,25 +430,61 @@ def plan_role(
             current_direct_strategy = _direct_domain_strategy(template)
             if current_direct_strategy is not None or DIRECT_DOMAIN_STRATEGY in owned:
                 before[DIRECT_DOMAIN_STRATEGY] = current_direct_strategy
+            observed_exit = _observed_transit_objects(template)
+            if WARP_OUTBOUND_KEY in observed_exit or WARP_OUTBOUND_KEY in owned:
+                if WARP_OUTBOUND_KEY in observed_exit:
+                    before[WARP_OUTBOUND_KEY] = observed_exit[WARP_OUTBOUND_KEY]
+                if inputs.warp_outbound is None and WARP_OUTBOUND_KEY in owned:
+                    desired_template["outbounds"] = [
+                        item for item in desired_template.get("outbounds", [])
+                        if _transit_identity("outbounds/", item.get("tag", "")) != WARP_OUTBOUND_KEY
+                    ]
+            if EXIT_WARP_ROUTE_KEY in actual_rules:
+                previously_managed.add(rule_digest(actual_rules[EXIT_WARP_ROUTE_KEY]))
+                before[EXIT_WARP_ROUTE_KEY] = actual_rules[EXIT_WARP_ROUTE_KEY]
+            if inputs.warp_outbound is not None and isinstance(config.get("warp_exit_client"), Mapping):
+                keys.add(EXIT_WARP_ROUTE_KEY)
+                before[RULE_ORDER] = [key for key in actual_rules if key in keys or key in owned]
         before.update({key: value for key, value in dns_before.items() if key in dns_after or key in owned})
         for key in owned.keys() - dns_after.keys():
             if key.startswith("dns/"):
                 _remove_dns_object(desired_template, key)
-        prepared = RoleInputs(rules=tagged, dns=inputs.dns, outbounds=inputs.outbounds)
+        prepared = RoleInputs(
+            rules=tagged, dns=inputs.dns, outbounds=inputs.outbounds,
+            warp_outbounds=inputs.warp_outbounds, warp_outbound=inputs.warp_outbound,
+        )
         desired_template = build_xray_template(
             desired_template, config, prepared, client_tags,
             previously_managed=previously_managed, force_conflicts=force,
             runtime_outbound_tags=runtime_outbound_tags,
         )
         if role == "transit":
-            rule = active if inputs.outbounds else block
-            slot = -1 if inputs.outbounds else 1
-            desired_template["routing"]["rules"][slot] = rule
-            keys.add(_rule_key(rule))
-            order_state[TRANSIT_PHASE] = "active" if inputs.outbounds else "blocked"
+            if regular_tags:
+                reg_rule = active if inputs.outbounds else block
+                assert reg_rule is not None
+                reg_cond = _rule_conditions(reg_rule)
+                reg_target = _route_target(reg_rule)
+                for idx, candidate in enumerate(desired_template["routing"]["rules"]):
+                    if _rule_conditions(candidate) == reg_cond and _route_target(candidate) == reg_target:
+                        desired_template["routing"]["rules"][idx] = reg_rule
+                        break
+                keys.add(_rule_key(reg_rule))
+            if warp_tag is not None:
+                keys.add(_rule_key(
+                    transit_warp_route_rule(warp_tag) if inputs.warp_outbounds else transit_warp_block_rule(warp_tag)
+                ))
+                for candidate in desired_template["routing"]["rules"]:
+                    rtag = candidate.get("ruleTag", "")
+                    if isinstance(rtag, str) and rtag.startswith(TRANSIT_WARP_RU_BLOCKED_TAG):
+                        keys.add(_rule_key(candidate))
+            order_state[TRANSIT_PHASE] = "active" if (inputs.outbounds or inputs.warp_outbounds) else "blocked"
             after.update({
                 key: value for key, value in _observed_transit_objects(desired_template).items() if key in transit_keys
             })
+        elif role == "exit" and inputs.warp_outbound is not None:
+            observed_after = _observed_transit_objects(desired_template)
+            if WARP_OUTBOUND_KEY in observed_after:
+                after[WARP_OUTBOUND_KEY] = observed_after[WARP_OUTBOUND_KEY]
         final_rules = _rules_by_key(desired_template)
         after.update({key: rule for key, rule in final_rules.items() if key in keys})
         after[RULE_ORDER] = [key for key in final_rules if key in keys]

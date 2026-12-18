@@ -33,6 +33,7 @@ class TransitUpdate:
     tags: list[str]
     exits: frozenset[str]
     transition: bool
+    warp_exits: frozenset[str] = frozenset()
 
 
 class TransitActivationTimeout(ValueError):
@@ -53,17 +54,22 @@ def prepare_transit(
     fresh: bool = False,
     force: bool = False,
     expected_tags: Sequence[str] | None = None,
+    adding_clients: bool = False,
 ) -> TransitUpdate:
     """Validate both transit phases before the initial panel write."""
     tags = list(expected_tags) if expected_tags is not None else configured_inbound_tags(config, verify_sniffing=fresh)
-    tags = verify_transit_inbounds(api.call(INBOUNDS, sensitive=True), tags, require_expected=not fresh)
-    if not inputs.outbounds and not config["transit"]["allow_pending_exits"]:
+    tags = verify_transit_inbounds(
+        api.call(INBOUNDS, sensitive=True), tags, require_expected=not (fresh or adding_clients),
+    )
+    if not (inputs.outbounds or inputs.warp_outbounds) and not config["transit"]["allow_pending_exits"]:
         raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
     update = prepare_role(directory, config, inputs, api, fresh=fresh, force=force, client_tags=tags)
     exits = frozenset(outbound["tag"] for outbound in inputs.outbounds)
-    transition = fresh or update.changes_xray or bool(exits and update.previous.get(TRANSIT_PHASE) == "blocked")
-    if not exits:
-        return TransitUpdate(update, update.plan.template, update, tags, exits, transition)
+    warp_exits = frozenset(outbound["tag"] for outbound in inputs.warp_outbounds)
+    any_exits = bool(exits or warp_exits)
+    transition = fresh or update.changes_xray or bool(any_exits and update.previous.get(TRANSIT_PHASE) == "blocked")
+    if not any_exits:
+        return TransitUpdate(update, update.plan.template, update, tags, exits, transition, warp_exits)
     guarded = revise_xray_template(update.current_template, with_transit_block(update.current_template, tags))
     blocked = blocked_transit_plan(update.plan, tags)
     staged = replace(update, plan=replace(blocked, template=revise_xray_template(guarded, blocked.template)))
@@ -72,7 +78,7 @@ def prepare_transit(
             check_xray(directory, guarded)
         if staged.plan.template != guarded:
             check_xray(directory, staged.plan.template)
-    return TransitUpdate(update, guarded, staged, tags, exits, transition)
+    return TransitUpdate(update, guarded, staged, tags, exits, transition, warp_exits)
 
 
 def _verify_client_scope(api: PanelAPI, tags: Sequence[str]) -> None:
@@ -117,14 +123,15 @@ def _fresh_observation(report: object, exits: frozenset[str], since: int) -> boo
     return False
 
 
-def _wait_for_exit(api: PanelAPI, exits: frozenset[str], since: int) -> bool:
+def _wait_for_exit(api: PanelAPI, exits: frozenset[str], since: int, *, warp_exits: frozenset[str] = frozenset()) -> bool:
+    groups = [group for group in (exits, warp_exits) if group]
     deadline = time.monotonic() + PROBE_TIMEOUT
     while time.monotonic() < deadline:
         try:
             report = api.call(OBSERVATORY, sensitive=True)
         except PanelResponseUnavailable:
             report = None
-        fresh = _fresh_observation(report, exits, since)
+        fresh = bool(groups) and all(_fresh_observation(report, group, since) for group in groups)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -145,7 +152,7 @@ def apply_transit(
     """Activate the prepared configuration or leave its verified client block in place."""
     update = prepared.update
     if not prepared.transition:
-        if not prepared.exits:
+        if not (prepared.exits or prepared.warp_exits):
             verify_blocked(api, prepared.tags)
         write_role(directory, api, update, before_write=before_write)
         return update
@@ -161,13 +168,18 @@ def apply_transit(
     if enable_clients is None:
         _verify_client_scope(api, prepared.tags)
 
-    if prepared.exits:
+    if prepared.exits or prepared.warp_exits:
         stage = prepared.staged
         write_template(prepared.guarded, stage.plan.template)
         verify_blocked(api, prepared.tags)
         verify_running_xray(directory, stage.plan.template, role="transit")
         after_apply = int(time.time())
-        if not _wait_for_exit(api, prepared.exits, after_apply):
+        ready = (
+            _wait_for_exit(api, prepared.exits, after_apply, warp_exits=prepared.warp_exits)
+            if prepared.warp_exits
+            else _wait_for_exit(api, prepared.exits, after_apply)
+        )
+        if not ready:
             if update.previous.get(TRANSIT_PHASE) == "blocked" and prepared.guarded != update.current_template:
                 # Restoring an older pending scope could leave new GUI inbounds uncovered.
                 write_template(stage.plan.template, prepared.guarded)

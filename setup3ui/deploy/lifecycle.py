@@ -11,7 +11,7 @@ from typing import Any
 
 from setup3ui.certificates.acme import certificate_lock
 from setup3ui.certificates.renewal import UNIT, UNIT_DIR
-from setup3ui.config import is_local_reality
+from setup3ui.config import has_warp_inbound, is_local_reality
 from setup3ui.deploy.caddy import prepare_caddy_image
 from setup3ui.deploy.managed import (
     ROLE_STATE_FILE, backup_installation, compose, restore_role_state, restore_snapshot,
@@ -59,6 +59,8 @@ def _panel_health(directory: Path, config: Mapping[str, Any]) -> None:
         verify_local_reality_target(config["domain"], config["reality_local_target_port"], directory / "www")
     elif caddy and config.get("role") == "transit" and "domain" in config:
         verify_https(config["domain"], 443, "/", {200})
+    if has_warp_inbound(config):
+        verify_local_reality_target(config["warp_domain"], config["warp_local_target_port"], directory / "www")
 
 
 def _image_id(name: str) -> str:

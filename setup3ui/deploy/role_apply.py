@@ -260,6 +260,11 @@ def _runtime_matches(
         actual_strategy = ((running_outbounds[0].get("streamSettings") or {}).get("sockopt") or {}).get("domainStrategy")
         if expected_strategy is not None and actual_strategy != expected_strategy:
             return False
+        expected_warp = next((item for item in template.get("outbounds", []) if item.get("tag") == "warp"), None)
+        if expected_warp is not None:
+            actual_warp = next((item for item in running_outbounds if item.get("tag") == "warp"), None)
+            if actual_warp != expected_warp:
+                return False
     if role == "transit":
         desired_by_tag = {item["tag"]: item for item in template["outbounds"] if item.get("tag")}
         actual_by_tag = {item["tag"]: item for item in running_outbounds if item.get("tag")}
@@ -353,8 +358,16 @@ def prepare_role(
         _check_runtime_order(database, config["role"], runtime_outbound_tags)
     all_settings = _read_desired_settings(api, rows, set(inputs.xui_settings))
     previous = {} if fresh else read_role_state(directory, config["role"])
+    effective_inputs = inputs
+    if config["role"] == "exit" and config.get("warp") and inputs.warp_outbound is None:
+        from setup3ui.panel.warp import provision_warp_outbound
+
+        effective_inputs = replace(
+            inputs,
+            warp_outbound=provision_warp_outbound(api, config, directory, existing_template=template),
+        )
     plan = plan_role(
-        config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
+        config, effective_inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
         all_settings, previous, fresh=fresh, force=force, client_tags=client_tags,
         runtime_outbound_tags=runtime_outbound_tags,
     )
@@ -468,7 +481,7 @@ def _redact(value: Any) -> Any:
         result = {}
         for key, item in value.items():
             normalized = key.lower()
-            if normalized in {"id", "email", "headers", "webhook", "users", "clients", "pass"} or any(
+            if normalized in {"id", "email", "headers", "webhook", "users", "clients", "pass", "reserved"} or any(
                 word in normalized for word in ("password", "token", "privatekey", "secret")
             ):
                 result[key] = MASK
@@ -491,8 +504,20 @@ def render_live_role(
     tags = _cached_runtime_tags(database) if config["role"] in ROLE_STRATEGIES else []
     _check_runtime_order(database, config["role"], tags)
     client_tags = _local_transit_tags(database, config) if config["role"] == "transit" else []
+    effective_inputs = inputs
+    if config["role"] == "exit" and config.get("warp") and inputs.warp_outbound is None:
+        from setup3ui.panel.warp import placeholder_warp_outbound
+
+        existing_warp = next(
+            (item for item in template.get("outbounds", []) if isinstance(item, dict) and item.get("tag") == "warp"),
+            None,
+        )
+        effective_inputs = replace(
+            inputs,
+            warp_outbound=existing_warp if existing_warp is not None else placeholder_warp_outbound(config["warp_endpoint"]),
+        )
     plan = plan_role(
-        config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
+        config, effective_inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
         rows, previous, force=force,
         runtime_outbound_tags=tags, client_tags=client_tags,
     )

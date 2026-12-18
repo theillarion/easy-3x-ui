@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any, Never
 
 from setup3ui import ASSETS
-from setup3ui.config import merge_config, role_asset_root, role_profile
-from setup3ui.panel.inbounds import configured_inbound_tags
+from setup3ui.config import has_warp_inbound, merge_config, role_asset_root, role_profile
+from setup3ui.panel.inbounds import configured_inbound_tags, default_warp_tag
 from setup3ui.panel.xui_settings import SettingValue, read_xui_settings
 
 MATCHERS = {
@@ -28,6 +28,10 @@ EXIT_DIRECT_DOMAIN_STRATEGY = "ForceIPv4v6"
 MASK = "[redacted]"
 TRANSIT_BLOCK_TAG = "easy-3x-ui-transit-block"
 TRANSIT_ROUTE_TAG = "easy-3x-ui-transit-route"
+TRANSIT_WARP_BLOCK_TAG = "easy-3x-ui-transit-warp-block"
+TRANSIT_WARP_ROUTE_TAG = "easy-3x-ui-transit-warp-route"
+TRANSIT_WARP_RU_BLOCKED_TAG = "easy-3x-ui-transit-warp-ru-blocked"
+EXIT_WARP_ROUTE_TAG = "easy-3x-ui-exit-warp-route"
 XRAY_REVISION_PREFIX = "easy-3x-ui-revision-"
 TRANSIT_PROBE_URL = "https://www.google.com/generate_204"
 
@@ -41,6 +45,8 @@ class RoleInputs:
     outbounds: list[dict[str, Any]] = field(default_factory=list)
     xui_settings: dict[str, SettingValue] = field(default_factory=dict)
     files: dict[str, str] = field(default_factory=dict)
+    warp_outbounds: list[dict[str, Any]] = field(default_factory=list)
+    warp_outbound: dict[str, Any] | None = None
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -127,8 +133,8 @@ def _routing_rules(value: object) -> list[dict[str, Any]]:
     return value
 
 
-def _outbound(path: str, index: int, files: dict[str, str]) -> dict[str, Any]:
-    label = f"transit.outbound_files[{index}]"
+def _outbound(path: str, index: int, files: dict[str, str], *, field: str = "transit.outbound_files") -> dict[str, Any]:
+    label = f"{field}[{index}]"
     outbound = _json_file(Path(path), label, files)
     if not _tag(outbound.get("tag")) or not _tag(outbound.get("protocol")):
         raise ValueError(f"{label} must define an outbound with a tag and protocol.")
@@ -162,13 +168,27 @@ def load_role_inputs(config: Mapping[str, Any]) -> RoleInputs:
     inputs.dns = _asset_file(config, profile, root, "dns_file", inputs.files)
     if "servers" in inputs.dns and not isinstance(inputs.dns["servers"], list):
         raise ValueError("dns_file servers must be a list.")
+    if role == "exit" and config.get("warp") and config.get("warp_outbound_file"):
+        from setup3ui.panel.warp import read_warp_outbound_file
+
+        warp_path = Path(config["warp_outbound_file"])
+        inputs.warp_outbound = read_warp_outbound_file(warp_path, config["warp_endpoint"])
+        inputs.files["warp_outbound_file"] = hashlib.sha256(warp_path.read_bytes()).hexdigest()
     if role == "transit":
-        if any(rule.get("ruleTag") in (TRANSIT_BLOCK_TAG, TRANSIT_ROUTE_TAG) for rule in inputs.rules):
+        reserved = {
+            TRANSIT_BLOCK_TAG, TRANSIT_ROUTE_TAG, TRANSIT_WARP_BLOCK_TAG,
+            TRANSIT_WARP_ROUTE_TAG, TRANSIT_WARP_RU_BLOCKED_TAG,
+        }
+        if any(rule.get("ruleTag") in reserved for rule in inputs.rules):
             raise ValueError("routing_file uses a transit ruleTag reserved by the installer.")
         inputs.outbounds = [
             _outbound(path, index, inputs.files) for index, path in enumerate(config["transit"]["outbound_files"])
         ]
-        tags = [outbound["tag"] for outbound in inputs.outbounds]
+        inputs.warp_outbounds = [
+            _outbound(path, index, inputs.files, field="transit.warp_outbound_files")
+            for index, path in enumerate(config["transit"].get("warp_outbound_files", ()))
+        ]
+        tags = [outbound["tag"] for outbound in [*inputs.outbounds, *inputs.warp_outbounds]]
         if len(set(tags)) != len(tags):
             raise ValueError("Transit outbound tags must be unique.")
     return inputs
@@ -220,15 +240,36 @@ def _combine_rules(rules: Sequence[dict[str, Any]], *, force_conflicts: bool) ->
     return list(combined.values())
 
 
+def _upsert_balancer(
+    balancers: list[dict[str, Any]], tag: str, selector: list[str], *, force_conflicts: bool,
+) -> None:
+    desired = {"tag": tag, "selector": selector, "fallbackTag": "blocked", "strategy": {"type": "leastPing"}}
+    for index, existing in enumerate(balancers):
+        if existing.get("tag") == tag:
+            if existing != desired and not force_conflicts:
+                raise _conflict(
+                    "The transit balancing configuration conflicts with an existing balancer.",
+                    existing, desired, {"tag", "selector", "fallbackTag"},
+                )
+            balancers[index] = desired
+            return
+    balancers.append(desired)
+
+
 def _add_transit_outbounds(
     template: dict[str, Any], inputs: RoleInputs, *, force_conflicts: bool,
     runtime_outbound_tags: Collection[str],
 ) -> None:
     outbounds = template.setdefault("outbounds", [])
-    tags = [outbound["tag"] for outbound in inputs.outbounds]
+    regular_tags = [outbound["tag"] for outbound in inputs.outbounds]
+    warp_tags = [outbound["tag"] for outbound in inputs.warp_outbounds]
+    all_transit = [*inputs.outbounds, *inputs.warp_outbounds]
+    tags = [*regular_tags, *warp_tags]
+    if any(w.startswith(r) or r.startswith(w) for r in regular_tags for w in warp_tags):
+        raise ValueError("Transit outbound tags in outbound_files and warp_outbound_files must not share a prefix.")
     if {"direct", "blocked", "api"}.intersection(tags):
         raise ValueError("A transit outbound uses a system tag.")
-    for outbound in inputs.outbounds:
+    for outbound in all_transit:
         if outbound["tag"] in runtime_outbound_tags:
             raise _conflict(
                 "A transit outbound tag conflicts with a runtime subscription outbound.",
@@ -255,23 +296,31 @@ def _add_transit_outbounds(
             )
     routing = template["routing"]
     balancers = routing.setdefault("balancers", [])
-    proxy = {"tag": "proxy", "selector": tags, "fallbackTag": "blocked", "strategy": {"type": "leastPing"}}
-    for index, existing in enumerate(balancers):
-        if existing.get("tag") == "proxy":
-            if existing != proxy and not force_conflicts:
-                raise _conflict(
-                    "The transit balancing configuration conflicts with an existing balancer.",
-                    existing, proxy, {"tag", "selector", "fallbackTag"},
-                )
-            balancers[index] = proxy
-            break
-    else:
-        balancers.append(proxy)
+    if regular_tags:
+        _upsert_balancer(balancers, "proxy", regular_tags, force_conflicts=force_conflicts)
+    if warp_tags:
+        _upsert_balancer(balancers, "proxy-warp", warp_tags, force_conflicts=force_conflicts)
     observatory = template.setdefault("observatory", {
         "probeURL": TRANSIT_PROBE_URL, "probeInterval": "5s", "enableConcurrency": True,
     })
     selectors = observatory.get("subjectSelector", [])
     observatory["subjectSelector"] = list(dict.fromkeys([*selectors, *tags]))
+
+
+def _add_exit_warp_outbound(
+    template: dict[str, Any], warp_outbound: dict[str, Any], *, force_conflicts: bool,
+) -> None:
+    outbounds = template.setdefault("outbounds", [])
+    for index, previous in enumerate(outbounds):
+        if previous.get("tag") == warp_outbound["tag"]:
+            if previous != warp_outbound and not force_conflicts:
+                raise _conflict(
+                    "The exit WARP outbound conflicts with an existing outbound.",
+                    previous, warp_outbound, {"tag", "protocol"},
+                )
+            outbounds[index] = warp_outbound
+            return
+    outbounds.insert(1, warp_outbound)
 
 
 def transit_block_rule(tags: Sequence[str]) -> dict[str, Any]:
@@ -282,6 +331,16 @@ def transit_block_rule(tags: Sequence[str]) -> dict[str, Any]:
 def transit_route_rule(tags: Sequence[str]) -> dict[str, Any]:
     """Use the leastPing balancer after the role's earlier routing matches."""
     return {"type": "field", "inboundTag": list(tags), "balancerTag": "proxy", "ruleTag": TRANSIT_ROUTE_TAG}
+
+
+def transit_warp_block_rule(tag: str) -> dict[str, Any]:
+    """Block AUTO WARP client traffic until a WARP exit outbound is active."""
+    return {"type": "field", "inboundTag": [tag], "outboundTag": "blocked", "ruleTag": TRANSIT_WARP_BLOCK_TAG}
+
+
+def transit_warp_route_rule(tag: str) -> dict[str, Any]:
+    """Route AUTO WARP client traffic through the proxy-warp balancer."""
+    return {"type": "field", "inboundTag": [tag], "balancerTag": "proxy-warp", "ruleTag": TRANSIT_WARP_ROUTE_TAG}
 
 
 def with_transit_block(template: Mapping[str, Any], tags: Sequence[str]) -> dict[str, Any]:
@@ -307,7 +366,7 @@ def _validate_targets(
     outbound_tags.update(runtime_outbound_tags)
     balancer_tags = {item.get("tag") for item in template["routing"].get("balancers", [])}
     _check_targets(template["routing"]["rules"], outbound_tags, balancer_tags)
-    _check_targets(pending_rules, outbound_tags, balancer_tags | {"proxy"})
+    _check_targets(pending_rules, outbound_tags, balancer_tags | {"proxy", "proxy-warp"})
 
 
 def _check_targets(
@@ -391,39 +450,72 @@ def build_xray_template(
     if role == "transit":
         if not client_tags or len(set(client_tags)) != len(client_tags) or "api" in client_tags:
             raise ValueError("Transit needs unique client inbound tags distinct from the API tag.")
-        if inputs.outbounds:
+        warp_tag = (config.get("warp_tag") or default_warp_tag(config)) if has_warp_inbound(config) else None
+        regular_tags = [tag for tag in client_tags if tag != warp_tag]
+        has_any_exits = bool(inputs.outbounds or inputs.warp_outbounds)
+        if has_any_exits:
             _add_transit_outbounds(
                 template, deepcopy(inputs), force_conflicts=force_conflicts, runtime_outbound_tags=runtime_outbound_tags,
             )
-        if block_clients or not inputs.outbounds:
-            pending = {"type": "field", "inboundTag": list(client_tags), "outboundTag": "blocked"}
-            system_rules.insert(1, pending)
-            if not inputs.outbounds:
-                pending_rules = role_rules
-                role_rules = []
-        else:
-            terminal = [{"type": "field", "inboundTag": list(client_tags), "balancerTag": "proxy"}]
+        if regular_tags:
+            if block_clients or not inputs.outbounds:
+                system_rules.insert(1, {"type": "field", "inboundTag": regular_tags, "outboundTag": "blocked"})
+            else:
+                terminal.append({"type": "field", "inboundTag": regular_tags, "balancerTag": "proxy"})
+        if warp_tag is not None:
+            if block_clients or not inputs.warp_outbounds:
+                system_rules.insert(1, transit_warp_block_rule(warp_tag))
+            else:
+                expanded_rules: list[dict[str, Any]] = []
+                warp_ru_count = 0
+                for rule in role_rules:
+                    if rule.get("enabled") is not False and _route_target(rule) == (None, "proxy") and "inboundTag" not in rule:
+                        suffix = "" if warp_ru_count == 0 else f"-{warp_ru_count}"
+                        warp_ru_count += 1
+                        expanded_rules.append(
+                            deepcopy(rule)
+                            | {
+                                "inboundTag": [warp_tag],
+                                "balancerTag": "proxy-warp",
+                                "ruleTag": f"{TRANSIT_WARP_RU_BLOCKED_TAG}{suffix}",
+                            }
+                        )
+                    expanded_rules.append(rule)
+                role_rules = expanded_rules
+                terminal.append(transit_warp_route_rule(warp_tag))
+        if not has_any_exits:
+            pending_rules = role_rules
+            role_rules = []
     elif not template.get("outbounds") or template["outbounds"][0].get("tag") != "direct":
         raise ValueError("The exit role requires direct as the first Xray outbound.")
     else:
         template["outbounds"][0] = _exit_direct_outbound(template["outbounds"][0])
-    if terminal:
-        conditions = _rule_conditions(terminal[0])
+        if inputs.warp_outbound is not None:
+            _add_exit_warp_outbound(template, deepcopy(inputs.warp_outbound), force_conflicts=force_conflicts)
+            if isinstance(config.get("warp_exit_client"), Mapping):
+                terminal.append({
+                    "type": "field",
+                    "user": [config["warp_exit_client"]["name"]],
+                    "outboundTag": "warp",
+                    "ruleTag": EXIT_WARP_ROUTE_TAG,
+                })
+    for term in terminal:
+        conditions = _rule_conditions(term)
         matches = [
             rule for rule in [*role_rules, *manual]
             if rule.get("enabled") is not False and _rule_conditions(rule) == conditions
         ]
         if not force_conflicts:
             for rule in matches:
-                if _route_target(rule) != (None, "proxy"):
+                if _route_target(rule) != _route_target(term):
                     raise _conflict(
-                        "A routing rule conflicts with the generated transit catch-all.", rule, terminal[0],
+                        "A routing rule conflicts with the generated transit catch-all.", rule, term,
                         RULE_CONFLICT_FIELDS,
                     )
         role_rules = [rule for rule in role_rules if rule not in matches]
         manual = [rule for rule in manual if rule not in matches]
     routing["rules"] = _combine_rules([*system_rules, *role_rules, *manual, *terminal], force_conflicts=force_conflicts)
-    if inputs.dns and (role == "exit" or inputs.outbounds):
+    if inputs.dns and (role == "exit" or inputs.outbounds or inputs.warp_outbounds):
         template["dns"] = merge_config(template.get("dns") or {}, deepcopy(inputs.dns))
     _validate_targets(template, pending_rules=pending_rules, runtime_outbound_tags=runtime_outbound_tags)
     return template
@@ -433,8 +525,23 @@ def render_xray_template(config: Mapping[str, Any], inputs: RoleInputs) -> dict[
     """Render the stock template with proposed transports and redact outbound details."""
     base = _json_file(ASSETS / "xray-default.json", "the stock Xray template")
     tags = configured_inbound_tags(config, verify_sniffing=True) if config["role"] == "transit" else ()
-    template = build_xray_template(base, config, inputs, tags)
-    private_tags = {item["tag"] for item in inputs.outbounds}
+    effective_inputs = inputs
+    if config.get("role") == "exit" and config.get("warp") and inputs.warp_outbound is None:
+        from setup3ui.panel.warp import placeholder_warp_outbound
+
+        effective_inputs = RoleInputs(
+            rules=inputs.rules,
+            dns=inputs.dns,
+            outbounds=inputs.outbounds,
+            xui_settings=inputs.xui_settings,
+            files=inputs.files,
+            warp_outbounds=inputs.warp_outbounds,
+            warp_outbound=placeholder_warp_outbound(config["warp_endpoint"]),
+        )
+    template = build_xray_template(base, config, effective_inputs, tags)
+    private_tags = {item["tag"] for item in [*effective_inputs.outbounds, *effective_inputs.warp_outbounds]}
+    if effective_inputs.warp_outbound is not None:
+        private_tags.add(effective_inputs.warp_outbound["tag"])
     for outbound in template.get("outbounds", []):
         if outbound.get("tag") in private_tags:
             for key in outbound.keys() - {"tag", "protocol"}:

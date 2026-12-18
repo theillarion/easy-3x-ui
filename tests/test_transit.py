@@ -224,4 +224,4 @@ class TransitTests(TestCase):
         with self.assertRaisesRegex(ValueError, "requires outbound files"):
             read_config(path, False)
         config = read_config(path, False, restoring=True)
-        self.assertEqual(config["transit"], {"outbound_files": [], "allow_pending_exits": False})
+        self.assertEqual(config["transit"], {"outbound_files": [], "warp_outbound_files": [], "allow_pending_exits": False})

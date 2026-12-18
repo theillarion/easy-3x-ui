@@ -552,7 +552,7 @@ class ReconfigureTests(TestCase):
         exit_cfg = validate_config({
             "role": "exit", "https": "caddy", "domain": "en1.example.org", "email": "ops@example.org",
             "reality": True, "direct_xhttp": True, "install_dir": str(self.root),
-            "reality_sni": ["www.microsoft.com"], "exit_client": False,
+            "reality_sni": ["www.microsoft.com"], "exit_client": False, "warp": False,
         })
         self.config.write_text(yaml.safe_dump(exit_cfg), encoding="utf-8")
         (self.backup / "config.yml").write_text(self.config.read_text(), encoding="utf-8")

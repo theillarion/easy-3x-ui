@@ -97,7 +97,7 @@ class RuntimeRoleTests(TestCase):
             "role": role, "domain": "example.org", "email": "ops@example.org", "https": "certbot",
             "install_dir": str(self.directory), "panel_port": panel_port, "subscription_port": sub_port,
             "reality": False, "direct_xhttp": False, "nftguard": {"enabled": False},
-        } | AUTH | overrides)
+        } | ({"warp": False} if role == "exit" else {}) | AUTH | overrides)
         install.install(config, port_plan(config), interactive=False)
         return self.saved_config()
 

@@ -114,6 +114,23 @@ transit:
 
 На транзите примени конфиг командой `sudo setup-3x-ui install --config /root/transit.yml`. После сброса `exit` передай обновлённый файл и повтори эту команду на транзите.
 
+### Маршрут через Cloudflare WARP (`exit` и `transit`)
+
+В профиле `exit` по умолчанию включён userspace-outbound `warp` (`protocol: "wireguard"`), второй служебный клиент `warp_exit_client` (`ru1-warp`) и экспорт `/opt/3x-ui/outbounds/ru1-warp.json`:
+
+| Поле | Роль | Значение |
+| --- | --- | --- |
+| `warp` | `exit` | Включает выход `warp` (`true` по умолчанию). |
+| `warp_outbound_file` | `exit` | Абсолютный путь к готовому JSON-файлу WireGuard (`0600`). Если указан, авторегистрация в Cloudflare не выполняется. |
+| `warp_endpoint` | `exit` | Endpoint WireGuard `host:port`, по умолчанию `engage.cloudflareclient.com:2408`. |
+| `warp_exit_client` | `exit` | Служебный клиент (`ru1-warp`, экспорт `ru1-warp.json`) или `false`. |
+| `transit.warp_outbound_files` | `transit` | Список абсолютных путей к экспортированным WARP-выходам `exit`-нод (балансировщик `proxy-warp`). |
+| `warp_inbound` | `transit` | Включает клиентский инбаунд `AUTO WARP` на `:443` через Caddy L4 (по умолчанию `true`, если заданы `transit.warp_outbound_files`). |
+| `warp_domain` | `transit` | Поддомен и SNI для `AUTO WARP`, по умолчанию `warp.<domain>`. |
+| `warp_backend_port` / `warp_local_target_port` | `transit` | Локальные порты для Xray (`8445`) и локального TLS target (`9444`). |
+| `warp_remark` / `warp_tag` / `warp_address` | `transit` | Примечание (`🇪🇺 AUTO WARP сервер`), тег и внешний адрес инбаунда. |
+| `subscription_hosts[].warp_inbound_port` / `warp_port` | `panel` | Порт инбаунда (`8445`) и публичный порт в подписке (`443`) для узла с `AUTO WARP`. |
+
 ## Создание клиента командой
 
 Новые клиенты получают `xtls-rprx-vision` по умолчанию. Флаг `--flow xtls-rprx-vision` или `--flow none` меняет Flow клиента, сохраняя его UUID. Без флага существующий клиент сохраняет прежний Flow.

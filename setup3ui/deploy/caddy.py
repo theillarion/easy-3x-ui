@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from setup3ui import ASSETS
-from setup3ui.config import is_local_reality, reality_sni_names
+from setup3ui.config import has_warp_inbound, is_local_reality, reality_sni_names
 from setup3ui.host.docker import docker
 
 CADDY_IMAGE = "setup-3x-ui-caddy:2.11.7-l4"
@@ -38,7 +38,10 @@ def prepare_caddy_image(image: str = CADDY_IMAGE, *, refresh: bool = False) -> N
 
 
 def render_caddy(
-    config: Mapping[str, Any], *, staging_local_target: tuple[str, int] | None = None,
+    config: Mapping[str, Any],
+    *,
+    staging_local_target: tuple[str, int] | None = None,
+    staging_warp_local_target: tuple[str, int] | None = None,
 ) -> str:
     """Use public HTTPS for web services and forward REALITY as raw TCP."""
     transit_domain = config.get("domain") if config.get("role") == "transit" else None
@@ -46,6 +49,12 @@ def render_caddy(
         (config["domain"], config["reality_local_target_port"])
         if is_local_reality(config)
         else staging_local_target
+    )
+    warp_enabled = has_warp_inbound(config)
+    warp_target = (
+        (config["warp_domain"], config["warp_local_target_port"])
+        if warp_enabled
+        else staging_warp_local_target
     )
     public_transit_site = bool(transit_domain and not is_local_reality(config))
     sections = [
@@ -55,14 +64,26 @@ def render_caddy(
         "\t\tprotocols h1 h2",
     ]
     if config["reality"]:
+        l4_routes = [
+            "\t\t\t\t@reality tls sni " + " ".join(reality_sni_names(config)),
+            "\t\t\t\troute @reality {",
+            f"\t\t\t\t\tproxy tcp/127.0.0.1:{config['reality_backend_port']}",
+            "\t\t\t\t}",
+        ]
+        if warp_enabled:
+            l4_routes.extend(
+                (
+                    f"\t\t\t\t@reality_warp tls sni {config['warp_domain']}",
+                    "\t\t\t\troute @reality_warp {",
+                    f"\t\t\t\t\tproxy tcp/127.0.0.1:{config['warp_backend_port']}",
+                    "\t\t\t\t}",
+                )
+            )
         sections.extend(
             (
                 "\t\tlistener_wrappers {",
                 "\t\t\tlayer4 {",
-                "\t\t\t\t@reality tls sni " + " ".join(reality_sni_names(config)),
-                "\t\t\t\troute @reality {",
-                f"\t\t\t\t\tproxy tcp/127.0.0.1:{config['reality_backend_port']}",
-                "\t\t\t\t}",
+                *l4_routes,
                 "\t\t\t}",
                 "\t\t\ttls",
                 "\t\t}",
@@ -73,6 +94,14 @@ def render_caddy(
         sections.extend(
             (
                 f"\tservers 127.0.0.1:{local_target[1]} {{",
+                "\t\tprotocols h1 h2",
+                "\t}",
+            )
+        )
+    if warp_target is not None:
+        sections.extend(
+            (
+                f"\tservers 127.0.0.1:{warp_target[1]} {{",
                 "\t\tprotocols h1 h2",
                 "\t}",
             )
@@ -166,4 +195,21 @@ def render_caddy(
                     "}",
                 )
             )
+    if warp_target is not None:
+        warp_domain, warp_port = warp_target
+        sections.extend(
+            (
+                "",
+                f"http://{warp_domain} {{",
+                "\tredir https://{host}{uri} 308",
+                "}",
+                "",
+                f"https://{warp_domain}:{warp_port} {{",
+                "\tbind 127.0.0.1",
+                "\timport public_tls",
+                "\troot * /srv",
+                "\tfile_server",
+                "}",
+            )
+        )
     return "\n".join(sections) + "\n"

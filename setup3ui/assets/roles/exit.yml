@@ -13,6 +13,14 @@ exit_client:
   inbounds: all
   export_inbound: auto
   export_outbound: ru1-transit.json
+warp: true
+warp_endpoint: engage.cloudflareclient.com:2408
+warp_exit_client:
+  name: ru1-warp
+  flow: xtls-rprx-vision
+  inbounds: all
+  export_inbound: auto
+  export_outbound: ru1-warp.json
 cdn: []
 routing_file: presets/exit/routing.json
 dns_file: presets/exit/dns.json

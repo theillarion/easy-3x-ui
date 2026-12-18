@@ -10,7 +10,7 @@ from typing import Any
 
 from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
-from setup3ui.config import is_local_reality, reality_sni_names, reality_target_address
+from setup3ui.config import has_warp_inbound, is_local_reality, reality_sni_names, reality_target_address
 from setup3ui.deploy.caddy import render_caddy
 from setup3ui.deploy.lifecycle import _panel_health
 from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_snapshot
@@ -24,10 +24,13 @@ from setup3ui.host.files import atomic_write
 from setup3ui.host.preflight import tcp_listeners
 from setup3ui.host.reality import check_external_target_loop, probe, report_probes
 from setup3ui.panel.api import PanelAPI
-from setup3ui.panel.clients import has_exit_client, prepare_exit_client
+from setup3ui.panel.clients import (
+    has_exit_client, has_warp_exit_client, prepare_exit_client, prepare_warp_exit_client,
+)
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _cdn, add_inbound, default_reality_tag, host_remark, inbound_remark, prepare_host, write_host,
+    _cdn, _warp_reality, add_inbound, default_reality_tag, default_warp_tag, host_remark, inbound_remark,
+    prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
 from setup3ui.panel.nodes import apply_nodes, prepare_nodes
@@ -163,16 +166,38 @@ def apply_config(
             or desired["reality_local_target_port"] != current.get("reality_local_target_port")
         )
     )
+    added_warp_inbound = has_warp_inbound(desired) and not has_warp_inbound(current)
+    if has_warp_inbound(desired) and (
+        not has_warp_inbound(current) or desired["warp_backend_port"] != current.get("warp_backend_port")
+    ):
+        needed_ports.add(desired["warp_backend_port"])
+    if has_warp_inbound(desired) and (
+        not has_warp_inbound(current) or desired["warp_local_target_port"] != current.get("warp_local_target_port")
+    ):
+        needed_ports.add(desired["warp_local_target_port"])
+    need_warp_stage = (
+        desired["https"] == "caddy"
+        and has_warp_inbound(desired)
+        and (
+            not has_warp_inbound(current)
+            or desired["warp_domain"] != current.get("warp_domain")
+            or desired["warp_local_target_port"] != current.get("warp_local_target_port")
+        )
+    )
     for port, address, owners in tcp_listeners():
         if port in needed_ports:
             raise ValueError(f"TCP port {port} is in use at {address} by {', '.join(owners) or 'unknown owner'}.")
-        if need_local_stage and port == 80 and (not owners or any(not owner.startswith("caddy ") for owner in owners)):
+        if (need_local_stage or need_warp_stage) and port == 80 and (
+            not owners or any(not owner.startswith("caddy ") for owner in owners)
+        ):
             raise ValueError(
                 f"TCP port 80 for ACME HTTP-01 is in use at {address} by {', '.join(owners) or 'unknown owner'}."
             )
     changed = {name for name in desired.keys() | current.keys() if desired.get(name) != current.get(name)}
     role = desired.get("role", "none")
-    if role == "transit" and (changed & LOCKED_TRANSIT_KEYS or added):
+    if role == "transit" and (
+        changed & LOCKED_TRANSIT_KEYS or added or (has_warp_inbound(current) and not has_warp_inbound(desired))
+    ):
         raise ValueError("Keep the existing client transports when reapplying a transit role.")
     for port in previous_cdns:
         if previous_cdns[port]["provider"] != next_cdns[port]["provider"]:
@@ -240,6 +265,30 @@ def apply_config(
             if host:
                 host_changes.append(host)
 
+        if has_warp_inbound(current):
+            previous = listener(inbounds, current["warp_backend_port"], "tcp", "reality")
+            inbound = deepcopy(previous)
+            stream = inbound["streamSettings"]
+            reality = stream["realitySettings"]
+            reality.update(
+                serverNames=[desired["warp_domain"]],
+                target=f"127.0.0.1:{desired['warp_local_target_port']}",
+            )
+            reality.setdefault("settings", {}).update(serverName=desired["warp_domain"])
+            proxies = stream.get("externalProxy")
+            if isinstance(proxies, list) and len(proxies) == 1:
+                proxies[0].update(dest=desired["warp_address"], remark=host_remark(desired["warp_address"]))
+            inbound["remark"] = inbound_remark(desired, desired["warp_remark"], flags)
+            tag = desired.get("warp_tag", default_warp_tag(desired))
+            saved_tags["warp_tag"] = tag
+            plan_inbound(inbound, previous, tag)
+            if "warp_address" not in changed:
+                host = prepare_host(api, inbound["id"], desired["warp_address"], 443, xhttp=False)
+                if host:
+                    host_changes.append(host)
+        elif added_warp_inbound:
+            saved_tags["warp_tag"] = desired.get("warp_tag", default_warp_tag(desired))
+
         for port in sorted(previous_cdns):
             backend = next_cdns[port]
             previous = listener(inbounds, port, "xhttp", "none")
@@ -268,13 +317,18 @@ def apply_config(
     role_update = None
     transit = None
     exit_client = None
+    warp_exit_client = None
     provision_exit = has_exit_client(desired)
+    provision_warp_exit = has_warp_exit_client(desired)
     if apply_role:
         assert api is not None
         if role == "transit":
+            expected = [*observed_tags, saved_tags["warp_tag"]] if (local_inbounds and added_warp_inbound) else (
+                observed_tags if local_inbounds else None
+            )
             transit = prepare_transit(
                 directory, desired, inputs, api, force=force_role_conflicts,
-                expected_tags=observed_tags if local_inbounds else None,
+                expected_tags=expected, adding_clients=added_warp_inbound,
             )
             role_update = transit.update
         else:
@@ -284,15 +338,18 @@ def apply_config(
             )
         if provision_exit and not (changes or added or host_changes):
             exit_client = prepare_exit_client(api, directory, dict(desired) | saved_tags)
+        if provision_warp_exit and not (changes or added or host_changes):
+            warp_exit_client = prepare_warp_exit_client(api, directory, dict(desired) | saved_tags)
         if (
             not changed and not changes and not host_changes and not caddy_changed
             and not role_update.changes_xray and not role_update.changes_settings
             and role_update.previous == role_update.plan.state
             and not (transit and transit.transition)
             and not (exit_client and exit_client.needs_update(api))
+            and not (warp_exit_client and warp_exit_client.needs_update(api))
             and not node_changes
         ):
-            if transit and not transit.exits:
+            if transit and not (transit.exits or transit.warp_exits):
                 verify_blocked(api, transit.tags)
             if role != "none":
                 verify_running_xray(directory, role_update.plan.template, role=role)
@@ -317,6 +374,8 @@ def apply_config(
     domains = [panel, subscription, *(item["origin"] for item in next_cdns.values())]
     if caddy and role == "transit" and "domain" in desired:
         domains.append(desired["domain"])
+    if caddy and has_warp_inbound(desired):
+        domains.append(desired["warp_domain"])
     check_dns(domains)
     if not is_local_reality(desired) and (changed & REALITY_SNI_KEYS) and (desired["reality"] or desired["direct_xhttp"]):
         check_external_target_loop(desired, require_resolution=True)
@@ -357,10 +416,45 @@ def apply_config(
             new_config.unlink(missing_ok=True)
 
     try:
-        if transit and not aliases and (transit.transition or transit.update.changes_settings):
+        if certificate_changed:
+            issue_certificate(directory, panel, subscription, desired["email"])
+        staging_caddyfile = b""
+        if need_local_stage or need_warp_stage:
+            stage_kwargs: dict[str, Any] = {}
+            if need_local_stage:
+                stage_kwargs["staging_local_target"] = (desired["domain"], desired["reality_local_target_port"])
+            if need_warp_stage:
+                stage_kwargs["staging_warp_local_target"] = (desired["warp_domain"], desired["warp_local_target_port"])
+            staging_caddyfile = render_caddy(current, **stage_kwargs).encode()
+            validate_caddy_bytes(staging_caddyfile)
+        if caddy_changed:
+            validate_caddy_bytes(new_caddyfile)
+        if need_local_stage or need_warp_stage:
+            atomic_write(caddyfile, staging_caddyfile, 0o644)
+            caddy_touched = True
+            _reload_caddy(directory)
+            if need_local_stage:
+                verify_local_reality_target(desired["domain"], desired["reality_local_target_port"], directory / "www")
+            if need_warp_stage:
+                verify_local_reality_target(desired["warp_domain"], desired["warp_local_target_port"], directory / "www")
+
+        def create_warp_inbound() -> None:
+            assert api is not None
+            image = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))["services"]["panel"]["image"]
+            inbound = _warp_reality(image, dict(desired) | saved_tags)
+            inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
+            mark_database_write()
+            add_inbound(api, inbound, desired)
+            api.call("panel/api/server/restartXrayService", {})
+
+        if transit and not aliases and (transit.transition or transit.update.changes_settings or added_warp_inbound):
             assert api is not None
             try:
-                role_update = apply_transit(directory, api, transit, before_write=mark_database_write)
+                role_update = apply_transit(
+                    directory, api, transit,
+                    enable_clients=create_warp_inbound if added_warp_inbound else None,
+                    before_write=mark_database_write,
+                )
             except TransitActivationTimeout as exc:
                 if not exc.refreshed_guard:
                     raise
@@ -370,21 +464,6 @@ def apply_config(
         if pending_timeout is not None:
             print(f"Transit client traffic remains blocked. Backup: {backup}.")
             raise pending_timeout
-        if certificate_changed:
-            issue_certificate(directory, panel, subscription, desired["email"])
-        staging_caddyfile = b""
-        if need_local_stage:
-            staging_caddyfile = render_caddy(
-                current, staging_local_target=(desired["domain"], desired["reality_local_target_port"]),
-            ).encode()
-            validate_caddy_bytes(staging_caddyfile)
-        if caddy_changed:
-            validate_caddy_bytes(new_caddyfile)
-        if need_local_stage:
-            atomic_write(caddyfile, staging_caddyfile, 0o644)
-            caddy_touched = True
-            _reload_caddy(directory)
-            verify_local_reality_target(desired["domain"], desired["reality_local_target_port"], directory / "www")
         if api and (changes or added):
             if guard is not None:
                 assert original_template is not None and transit is not None
@@ -417,8 +496,15 @@ def apply_config(
             if previous:
                 write_role_state(directory, retag_role_state(previous, original_template, translated_template))
             if transit is not None:
-                transit = prepare_transit(directory, desired, inputs, api, force=force_role_conflicts)
-                role_update = apply_transit(directory, api, transit, before_write=mark_database_write)
+                transit = prepare_transit(
+                    directory, desired, inputs, api, force=force_role_conflicts,
+                    adding_clients=added_warp_inbound,
+                )
+                role_update = apply_transit(
+                    directory, api, transit,
+                    enable_clients=create_warp_inbound if added_warp_inbound else None,
+                    before_write=mark_database_write,
+                )
             elif role_update is not None:
                 role_update = prepare_role(directory, desired, inputs, api, force=force_role_conflicts)
         if node_changes:
@@ -469,6 +555,13 @@ def apply_config(
             if exit_client is None or web_changed:
                 exit_client = prepare_exit_client(api, directory, dict(desired) | saved_tags)
             exit_client.apply(api, before_write=mark_database_write)
+        if provision_warp_exit:
+            assert api is not None
+            if web_changed and not provision_exit:
+                api = _login(directory, desired, auth, interactive=interactive)
+            if warp_exit_client is None or web_changed:
+                warp_exit_client = prepare_warp_exit_client(api, directory, dict(desired) | saved_tags)
+            warp_exit_client.apply(api, before_write=mark_database_write)
     except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:
         if failure is pending_timeout:
             raise
