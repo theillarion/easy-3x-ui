@@ -341,3 +341,182 @@ class ExitSyncTests(TestCase):
             reconfigure.apply_config(self.root, current, desired, {}, interactive=False, allow_remove_pinned=True)
         deleted_calls = [c.args[0] for c in api.call.call_args_list if c.args[0].startswith("panel/api/inbounds/del/")]
         self.assertEqual(set(deleted_calls), {"panel/api/inbounds/del/4", "panel/api/inbounds/del/5", "panel/api/inbounds/del/3"})
+
+    def test_exit_sync_interactive_auth_remote_session_and_cli_branches(self) -> None:
+        # _remote_session_request: HTTP 200 + Set-Cookie, HTTP != 200, success=False
+        conn = MagicMock()
+        resp_ok = MagicMock(status=200)
+        resp_ok.__enter__ = lambda s: s
+        resp_ok.__exit__ = lambda *_a: None
+        resp_ok.read.return_value = json.dumps({"success": True, "obj": []}).encode()
+        resp_ok.getheaders.return_value = [("Set-Cookie", "3x-ui=abc; Path=/")]
+        conn.getresponse.return_value = resp_ok
+        env, cookies = exit_sync._remote_session_request(conn, "POST", "/login", exit_sync.SimpleCookie(), {"a": "1"})
+        self.assertTrue(env["success"])
+        self.assertIn("3x-ui", cookies)
+
+        resp_500 = MagicMock(status=500)
+        resp_500.__enter__ = lambda s: s
+        resp_500.__exit__ = lambda *_a: None
+        conn.getresponse.return_value = resp_500
+        with self.assertRaisesRegex(ValueError, "HTTP 500"):
+            exit_sync._remote_session_request(conn, "GET", "/list", cookies)
+
+        resp_rej = MagicMock(status=200)
+        resp_rej.__enter__ = lambda s: s
+        resp_rej.__exit__ = lambda *_a: None
+        resp_rej.read.return_value = json.dumps({"success": False, "msg": "bad auth"}).encode()
+        resp_rej.getheaders.return_value = []
+        conn.getresponse.return_value = resp_rej
+        with self.assertRaisesRegex(ValueError, "bad auth"):
+            exit_sync._remote_session_request(conn, "GET", "/list", cookies)
+
+        # fetch_exit_inbounds_with_token
+        with patch.object(exit_sync, "_remote_call", return_value=self._sample_inbounds()):
+            self.assertEqual(len(exit_sync.fetch_exit_inbounds_with_token("https://e.example.org/", "tok")), 1)
+        with patch.object(exit_sync, "_remote_call", return_value="bad"), self.assertRaisesRegex(ValueError, "inbounds"):
+            exit_sync.fetch_exit_inbounds_with_token("https://e.example.org/", "tok")
+
+        # _find_exit_tcp_inbound fallback by port 8444, single tcp, and errors
+        by_port = exit_sync._find_exit_tcp_inbound([
+            {"tag": "custom", "port": 8444, "protocol": "vless", "streamSettings": {"network": "tcp", "security": "reality"}},
+        ])
+        self.assertEqual(by_port["tag"], "custom")
+        single = exit_sync._find_exit_tcp_inbound([
+            {"tag": "custom2", "port": 9444, "protocol": "vless", "streamSettings": {"network": "raw", "security": "reality"}},
+        ])
+        self.assertEqual(single["tag"], "custom2")
+        with self.assertRaisesRegex(ValueError, "Could not find a TCP REALITY"):
+            exit_sync._find_exit_tcp_inbound([])
+
+        # extract_exit_outbounds error branches and legacy ru1-transit fallback
+        bad_stream = {"tag": "in-8444-tcp", "port": 8444, "protocol": "vless", "settings": "{}", "streamSettings": {"network": "tcp", "security": "reality"}}
+        with self.assertRaisesRegex(ValueError, "realitySettings"):
+            exit_sync.extract_exit_outbounds([bad_stream], fallback_host="master.en3.example.org")
+        with self.assertRaisesRegex(ValueError, "publicKey"):
+            exit_sync.extract_exit_outbounds(
+                [bad_stream | {"streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {}}}}],
+                fallback_host="master.en3.example.org",
+            )
+        with self.assertRaisesRegex(ValueError, "serverNames"):
+            exit_sync.extract_exit_outbounds(
+                [bad_stream | {"streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {"publicKey": "k"}}}}],
+                fallback_host="master.en3.example.org",
+            )
+        slug, t_ob, w_ob = exit_sync.extract_exit_outbounds(
+            [{
+                "tag": "in-8444-tcp",
+                "port": 8444,
+                "protocol": "vless",
+                "settings": {"clients": [{"id": "11111111-1111-1111-1111-111111111111", "email": "ru1-transit"}]},
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {"serverNames": ["a.com"], "settings": {"publicKey": "k"}},
+                },
+            }],
+            fallback_host="master.en4.example.org",
+        )
+        self.assertEqual(slug, "en4")
+        self.assertEqual(t_ob["settings"]["vnext"][0]["address"], "en4.example.org")
+        self.assertIsNone(w_ob)
+
+        # fetch_exit_outbounds_interactive: token_file+auth_file error, non-interactive error, interactive token, interactive login
+        tok = self.root / "t.token"
+        tok.write_text("t\n", encoding="utf-8")
+        auth = self.root / "a.yml"
+        auth.write_text("admin_username: u\nadmin_password: p\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "not both"):
+            exit_sync.fetch_exit_outbounds_interactive(
+                "https://master.en3.example.org/",
+                token_file=tok, auth_file=auth, read_token_fn=lambda p: "t", read_yaml_fn=lambda p: {}, interactive=False,
+            )
+        with self.assertRaisesRegex(ValueError, "non-interactively"):
+            exit_sync.fetch_exit_outbounds_interactive(
+                "https://master.en3.example.org/",
+                read_token_fn=lambda p: "t", read_yaml_fn=lambda p: {}, interactive=False,
+            )
+        with (
+            patch.object(exit_sync, "fetch_exit_inbounds_with_login", return_value=self._sample_inbounds()),
+        ):
+            s, _, _ = exit_sync.fetch_exit_outbounds_interactive(
+                "https://master.en3.example.org/",
+                auth_file=auth,
+                read_token_fn=lambda p: "t",
+                read_yaml_fn=lambda p: {"admin_username": "u", "admin_password": "p"},
+                interactive=True,
+            )
+            self.assertEqual(s, "en3")
+        with (
+            patch.object(exit_sync.getpass, "getpass", return_value="tok-1"),
+            patch.object(exit_sync, "fetch_exit_inbounds_with_token", return_value=self._sample_inbounds()),
+        ):
+            s, _, _ = exit_sync.fetch_exit_outbounds_interactive(
+                "https://master.en3.example.org/",
+                read_token_fn=lambda p: "t", read_yaml_fn=lambda p: {}, interactive=True,
+            )
+            self.assertEqual(s, "en3")
+        with (
+            patch.object(exit_sync.getpass, "getpass", side_effect=["", "pwd"]),
+            patch("builtins.input", return_value="usr"),
+            patch.object(exit_sync, "fetch_exit_inbounds_with_login", return_value=self._sample_inbounds()),
+        ):
+            s, _, _ = exit_sync.fetch_exit_outbounds_interactive(
+                "https://master.en3.example.org/",
+                read_token_fn=lambda p: "t", read_yaml_fn=lambda p: {}, interactive=True,
+            )
+            self.assertEqual(s, "en3")
+
+        # CLI exit list --json / empty / exit remove interactive number + cancel
+        install_dir = self.root / "cli_app"
+        install_dir.mkdir()
+        (install_dir / "roles").symlink_to(ASSETS / "roles")
+        (install_dir / "presets").symlink_to(ASSETS / "presets")
+        (install_dir / "config.yml").write_text("role: transit\n", encoding="utf-8")
+        empty_cfg = validate_config({
+            "role": "transit",
+            "install_dir": str(install_dir),
+            "domain": "ru1.example.org",
+            "email": "ops@example.org",
+            "transit": {"outbound_files": [], "allow_pending_exits": True},
+        })
+        out = StringIO()
+        with (
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
+            patch.object(cli, "read_config", return_value=empty_cfg),
+            redirect_stdout(out),
+        ):
+            cli.main(["exit", "list", "--install-dir", str(install_dir)])
+            cli.main(["exit", "list", "--json", "--install-dir", str(install_dir)])
+        self.assertIn("No exit nodes configured.", out.getvalue())
+
+        en1_path = install_dir / "outbounds" / "transit-en1.json"
+        en1_path.parent.mkdir()
+        en1_path.write_text(
+            json.dumps({
+                "tag": "transit-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "a.com"}},
+            }),
+            encoding="utf-8",
+        )
+        one_cfg = validate_config({
+            "role": "transit",
+            "install_dir": str(install_dir),
+            "domain": "ru1.example.org",
+            "email": "ops@example.org",
+            "transit": {"outbound_files": [str(en1_path)]},
+        })
+        cancel_out = StringIO()
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
+            patch.object(cli, "read_config", return_value=one_cfg),
+            patch("builtins.input", side_effect=["1", "n"]),
+            redirect_stdout(cancel_out),
+        ):
+            cli.main(["exit", "remove", "--install-dir", str(install_dir)])
+        self.assertIn("Exit removal cancelled.", cancel_out.getvalue())

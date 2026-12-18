@@ -185,3 +185,49 @@ class PanelAutoHostsTests(TestCase):
         ):
             cli.main(["node", "sync", "--name", "RU1", "--install-dir", str(self.root), "--non-interactive"])
             sync_cli.assert_called_once_with(self.root, cfg_with_node, api, name="RU1")
+
+    def test_discover_edge_cases_and_sync_all_nodes(self) -> None:
+        self.assertEqual(managed_inbounds._decode_stream("{bad"), {})
+        self.assertEqual(managed_inbounds._decode_stream(123), {})
+        self.assertEqual(
+            managed_inbounds._public_address_from_inbounds([], "https://master.en1.example.org:443/p/"),
+            "en1.example.org",
+        )
+        tok = self._tok("en1.token")
+        node_opt = {
+            "name": "EN1",
+            "url": "https://master.en1.example.org:443/p/",
+            "token_file": str(tok),
+            "inbounds": ["all"],
+            "allow_private_address": False,
+        }
+        with patch("setup3ui.panel.nodes._remote_call", return_value="bad"), self.assertRaisesRegex(ValueError, "inbounds"):
+            managed_inbounds.discover_node_host_endpoints(node_opt)
+
+        # Unknown protocol, non-reality, invalid port, and non-matching xhttp tag are skipped
+        endpoints = managed_inbounds.discover_node_host_endpoints(
+            node_opt,
+            remote_inbounds=[
+                {"id": 1, "port": 8444, "tag": "in-8444-tcp", "protocol": "vmess", "streamSettings": {"network": "tcp", "security": "reality"}},
+                {"id": 2, "port": 8443, "tag": "in-8443-xhttp", "protocol": "vless", "streamSettings": {"network": "xhttp", "security": "none"}},
+                {"id": 3, "port": "bad", "tag": "in-8444-tcp", "protocol": "vless", "streamSettings": {"network": "tcp", "security": "reality"}},
+                {"id": 4, "port": 8080, "tag": "in-8080-xhttp-cdn-yandex", "protocol": "vless", "streamSettings": {"network": "xhttp", "security": "reality"}},
+                {"id": 5, "port": 8444, "tag": "in-8444-tcp", "protocol": "vless", "streamSettings": {"network": "ws", "security": "reality"}},
+            ],
+        )
+        self.assertEqual(endpoints, [])
+
+        # sync_panel_nodes with empty panel_nodes and with all nodes
+        api = MagicMock()
+        lifecycle.sync_panel_nodes(self.root, {"role": "panel", "panel_nodes": []}, api)
+        with (
+            patch("setup3ui.panel.nodes.prepare_nodes", return_value=["u"]) as prep,
+            patch("setup3ui.panel.nodes.apply_nodes") as apply_fn,
+            patch("setup3ui.panel.managed_inbounds.panel_host_changes", return_value=[("panel/api/hosts/add", {"inboundIds": [1]})]),
+            patch("setup3ui.panel.inbounds.write_host") as wh,
+            patch.object(lifecycle, "backup_installation", return_value=self.root / "backup"),
+        ):
+            lifecycle.sync_panel_nodes(self.root, {"role": "panel", "panel_nodes": [node_opt]}, api)
+        prep.assert_called_once_with(api, [node_opt])
+        apply_fn.assert_called_once()
+        wh.assert_called_once()

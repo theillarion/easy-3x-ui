@@ -135,7 +135,7 @@ def discover_node_host_endpoints(
             transport = "xhttp"
             if MANAGED_XHTTP_TAG.fullmatch(tag):
                 label = None
-            elif match := MANAGED_PINNED_XHTTP_TAG.fullmatch(tag):
+            elif (match := MANAGED_PINNED_XHTTP_TAG.fullmatch(tag)) and not match.group(1).startswith("cdn-"):
                 label = pinned_host_remark(address, match.group(1))
             else:
                 continue
