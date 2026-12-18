@@ -151,6 +151,7 @@ def test_connections(
     json_output: bool,
     *,
     download: bool = False,
+    non_interactive: bool = False,
 ) -> None:
     """Check direct access, each requested connection, and configured public endpoints."""
     results: list[Result] = []
@@ -170,7 +171,7 @@ def test_connections(
 
     if link_file:
         text = link_file.read_text(encoding="utf-8").strip()
-    elif os.isatty(0) and not json_output:
+    elif os.isatty(0) and not json_output and not non_interactive:
         text = getpass.getpass("VLESS link or HTTPS subscription URL (empty to skip): ").strip()
     else:
         text = ""
@@ -194,7 +195,7 @@ def test_connections(
             from setup3ui.diagnostics.xray import download_xray
 
             xray = download_xray(Path(stage))
-        for label, link in _select(links, interactive=os.isatty(0) and not json_output):
+        for label, link in _select(links, interactive=os.isatty(0) and not json_output and not non_interactive):
             try:
                 outbound = _outbound(link)
                 with _client(xray, outbound) as port_number:

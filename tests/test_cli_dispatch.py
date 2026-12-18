@@ -173,7 +173,7 @@ class CliDispatchTests(TestCase):
             encoding="utf-8",
         )
         with patch("setup3ui.deploy.lifecycle.reset") as reset:
-            main(["--config", str(job)])
+            main(["--config", str(job), "--non-interactive"])
         directory, config, auth = reset.call_args.args
         self.assertEqual(directory, self.directory)
         self.assertEqual(config["https"], "certbot")
@@ -209,7 +209,7 @@ class CliDispatchTests(TestCase):
                 "--download-xray",
             )
             test.assert_called_once_with(
-                None, None, ["https://example.org/"], "xray", True, download=True
+                None, None, ["https://example.org/"], "xray", True, download=True, non_interactive=False
             )
             with self.assertRaises(SystemExit) as error:
                 self.run_command("test", "--config", str(self.config))
@@ -445,3 +445,79 @@ class CliDispatchTests(TestCase):
             with self.assertRaises(SystemExit) as bad:
                 cli.main(["node", "remove", "--name", "bad name", "--yes", "--install-dir", str(root)])
             self.assertEqual(bad.exception.code, 1)
+
+    def test_config_keeps_interactive_unless_non_interactive_flag_is_passed(self) -> None:
+        from contextlib import nullcontext
+        from setup3ui import cli
+
+        fresh_dir = self.directory / "fresh"
+        fresh_cfg = self.directory / "fresh.yml"
+        fresh_cfg.write_text(
+            f"install_dir: {fresh_dir}\ndomain: example.org\nemail: fixture@example.org\n"
+            "reality: true\nreality_sni: [www.cloudflare.com]\nreality_target: www.cloudflare.com:443\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.install.install") as install_fn,
+        ):
+            cli.main(["install", "--config", str(fresh_cfg), "--install-dir", str(fresh_dir)])
+            self.assertTrue(install_fn.call_args.kwargs["interactive"])
+            cli.main(["install", "--config", str(fresh_cfg), "--install-dir", str(fresh_dir), "--non-interactive"])
+            self.assertFalse(install_fn.call_args.kwargs["interactive"])
+
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            self.assertRaises(SystemExit) as error,
+        ):
+            self.run_command("install", "--non-interactive")
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("install requires --config.", self.stderr.getvalue())
+
+        installed_cfg = self.directory / "config.yml"
+        installed_cfg.write_text(
+            f"install_dir: {self.directory}\ndomain: example.org\nemail: fixture@example.org\n"
+            "reality: true\nreality_sni: [www.cloudflare.com]\nreality_target: www.cloudflare.com:443\n",
+            encoding="utf-8",
+        )
+        desired_cfg = self.directory / "desired.yml"
+        desired_cfg.write_text(
+            f"install_dir: {self.directory}\ndomain: example.org\nemail: fixture@example.org\n"
+            "reality: true\nreality_sni: [tls.example.org]\nreality_target: tls.example.org:443\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=self.directory),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply_fn,
+        ):
+            self.run_command("install", "--config", str(desired_cfg))
+            self.assertTrue(apply_fn.call_args.kwargs["interactive"])
+            self.run_command("install", "--config", str(desired_cfg), "--non-interactive")
+            self.assertFalse(apply_fn.call_args.kwargs["interactive"])
+
+        auth_cfg = self.directory / "auth.yml"
+        auth_cfg.write_text("{}\n", encoding="utf-8")
+        panel_cfg = {"role": "panel", "https": "certbot", "panel_domain": "master.example.org", "panel_port": 2053}
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=self.directory),
+            patch.object(cli, "read_config", return_value=panel_cfg),
+            patch("setup3ui.deploy.reconfigure._login") as login_fn,
+            patch("setup3ui.panel.clients.prepare_client") as client_fn,
+            patch("setup3ui.panel.nodes.prepare_nodes", return_value=[]),
+            patch("setup3ui.panel.nodes.apply_nodes"),
+        ):
+            cli.main(["client", "add", "--name", "u1", "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg)])
+            self.assertTrue(login_fn.call_args.kwargs["interactive"])
+            client_fn.assert_called_once()
+            cli.main(["client", "add", "--name", "u1", "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg), "--non-interactive"])
+            self.assertFalse(login_fn.call_args.kwargs["interactive"])
+
+            cli.main(["node", "add", "--name", "N1", "--url", "https://n1.example.org/p/", "--token-file", str(auth_cfg), "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg)])
+            self.assertTrue(login_fn.call_args.kwargs["interactive"])
+            cli.main(["node", "add", "--name", "N1", "--url", "https://n1.example.org/p/", "--token-file", str(auth_cfg), "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg), "--non-interactive"])
+            self.assertFalse(login_fn.call_args.kwargs["interactive"])

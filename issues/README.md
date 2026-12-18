@@ -5,6 +5,10 @@
 ```text
 issues/
 ├── README.md
+├── config-flag-disables-interactive/
+│   └── README.md
+├── outbounds-permission-denied/
+│   └── README.md
 └── xhttp-seq-placement-old-client/
     └── README.md
 ```
@@ -12,6 +16,8 @@ issues/
 ## Список проблем
 
 - `I-001` · [Ошибка `SeqPlacement must be path when SessionPlacement is path` в старом Xray-core на XHTTP](xhttp-seq-placement-old-client/README.md) · Решено
+- `I-002` · [Нет доступа к `/opt/3x-ui/outbounds` под обычным пользователем (`permission denied`)](outbounds-permission-denied/README.md) · Открыто
+- `I-003` · [Передача `--config` принудительно отключает интерактивный ввод учётных данных](config-flag-disables-interactive/README.md) · Решено
 
 ## Как добавить проблему
 

@@ -93,13 +93,14 @@ def backup_defaults(source: Path) -> dict[str, Any]:
     return defaults
 
 
-def restore(directory: Path, source: Path | None, confirmed: bool) -> None:
+def restore(directory: Path, source: Path | None, confirmed: bool, *, interactive: bool | None = None) -> None:
     """Select a backup and confirm replacement of the local database."""
     from setup3ui.deploy.managed import operation_lock
     from setup3ui.panel.restore import restore_panel
 
+    can_prompt = sys.stdin.isatty() if interactive is None else (interactive and sys.stdin.isatty())
     if source is None:
-        if not sys.stdin.isatty():
+        if not can_prompt:
             raise ValueError("Set --from to the backup file or directory.")
         choices = sorted((directory / "backups").glob("*/x-ui.db"), reverse=True)
         choices.extend(sorted((directory / "backups").glob("x-ui-*.db"), reverse=True))
@@ -112,7 +113,7 @@ def restore(directory: Path, source: Path | None, confirmed: bool) -> None:
             raise ValueError("Choose a backup number from the list.")
         source = choices[int(selection) - 1]
     if not confirmed:
-        if not sys.stdin.isatty():
+        if not can_prompt:
             raise ValueError("Restore replaces the current database. Use --yes to confirm.")
         if input("Back up the current database and replace it? [y/N] ").strip().lower() not in {"y", "yes"}:
             print("Restore cancelled.")
@@ -548,6 +549,7 @@ def _client_command(argv: list[str], prog: str) -> None:
     add.add_argument("--export-inbound", help="Tag of the selected inbound to export.")
     add.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
     add.add_argument("--config", type=Path, help="YAML containing the current panel credentials.")
+    add.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
     args = parser.parse_args(argv)
     try:
         if args.export_outbound and (
@@ -563,7 +565,7 @@ def _client_command(argv: list[str], prog: str) -> None:
             auth = read_config_yaml(args.config) if args.config else {}
             if not isinstance(auth, dict):
                 raise ValueError("Authentication YAML must be a mapping.")
-            api = _login(directory, config, auth, interactive=not args.config)
+            api = _login(directory, config, auth, interactive=not args.non_interactive)
             prepare_client(
                 api, config, args.name, args.inbound,
                 export_path=args.export_outbound, export_tag=args.export_inbound, flow=args.flow,
@@ -598,12 +600,14 @@ def _node_command(argv: list[str], prog: str) -> None:
             sub.add_argument("--yes", action="store_true", help="Confirm node replacement without prompting.")
         sub.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
         sub.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
+        sub.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
 
     remove = commands.add_parser("remove", help="Remove a direct node and its synced inbounds.")
     remove.add_argument("--name", required=True)
     remove.add_argument("--yes", action="store_true", help="Confirm node removal without prompting.")
     remove.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
     remove.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
+    remove.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
 
     args = parser.parse_args(argv)
     try:
@@ -624,18 +628,19 @@ def _node_command(argv: list[str], prog: str) -> None:
             auth = read_config_yaml(args.config) if args.config else {}
             if not isinstance(auth, dict):
                 raise ValueError("Authentication YAML must be a mapping.")
-            api = _login(directory, config, auth, interactive=not args.config)
+            can_prompt = sys.stdin.isatty() and not args.non_interactive
+            api = _login(directory, config, auth, interactive=not args.non_interactive)
             if args.command == "add":
                 assert options is not None
                 apply_nodes(api, prepare_nodes(api, [options]))
             elif args.command == "remove":
                 remove_panel_node(
-                    directory, config, api, node_name, interactive=sys.stdin.isatty(), confirmed=args.yes,
+                    directory, config, api, node_name, interactive=can_prompt, confirmed=args.yes,
                 )
             else:
                 assert options is not None
                 replace_panel_node(
-                    directory, config, api, options, interactive=sys.stdin.isatty(), confirmed=args.yes,
+                    directory, config, api, options, interactive=can_prompt, confirmed=args.yes,
                     reattach_clients=not args.no_reattach_clients,
                 )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -705,10 +710,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.",
     )
+    parser.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
     args = parser.parse_args(raw_args)
     try:
+        can_prompt = sys.stdin.isatty() and not args.non_interactive
         explicit_directory = any(arg == "--install-dir" or arg.startswith("--install-dir=") for arg in raw_args)
-        if args.action == "install" and args.config is None and sys.stdin.isatty():
+        if args.action == "install" and args.config is None and can_prompt:
             if args.docker_user:
                 parser.error("--docker-user requires prepare-docker.")
             followup = _interactive_install(args, menu=not raw_args, explicit_directory=explicit_directory)
@@ -716,7 +723,7 @@ def main(argv: list[str] | None = None) -> None:
                 main(followup)
             return
         if args.action == "reality-sni":
-            if args.config or not sys.stdin.isatty():
+            if args.config or not can_prompt:
                 raise ValueError("Run reality-sni in a terminal, or use install --config for YAML.")
             change_reality_sni(args.install_dir)
             return
@@ -761,7 +768,8 @@ def main(argv: list[str] | None = None) -> None:
                     raise
                 test_config = None
             test_connections(
-                test_config, args.link_file, args.resource, args.xray, args.json, download=args.download_xray
+                test_config, args.link_file, args.resource, args.xray, args.json,
+                download=args.download_xray, non_interactive=args.non_interactive,
             )
             return
         if args.action == "update" and (args.component == "installer" or args.installer_source):
@@ -793,14 +801,14 @@ def main(argv: list[str] | None = None) -> None:
             elif args.action == "status":
                 show_status(directory, read_config(directory / "config.yml", False, installed=True)["https"])
             elif args.action == "restore":
-                restore(directory, args.backup_source, args.yes)
+                restore(directory, args.backup_source, args.yes, interactive=can_prompt)
             elif args.action == "update":
                 from setup3ui.deploy.lifecycle import rotate_token, update
 
                 if args.rotate_token:
                     print("Replacing a token invalidates the previous token with this name.")
                     if not args.yes and (
-                        not sys.stdin.isatty() or input("Replace the token? [y/N] ").strip().lower() not in {"y", "yes"}
+                        not can_prompt or input("Replace the token? [y/N] ").strip().lower() not in {"y", "yes"}
                     ):
                         raise ValueError("Token replacement was not confirmed.")
                     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", args.token_name):
@@ -814,7 +822,7 @@ def main(argv: list[str] | None = None) -> None:
                 from setup3ui.deploy.lifecycle import reset
 
                 if not args.yes and (
-                    not sys.stdin.isatty()
+                    not can_prompt
                     or input("Back up and reset the database and token? [y/N] ").strip().lower() not in {"y", "yes"}
                 ):
                     raise ValueError("Database reset was not confirmed.")
@@ -822,7 +830,7 @@ def main(argv: list[str] | None = None) -> None:
                 if not isinstance(auth, dict):
                     raise ValueError("Authentication YAML must be a mapping.")
                 with operation_lock():
-                    reset(directory, read_config(directory / "config.yml", False, installed=True), auth, interactive=not args.config)
+                    reset(directory, read_config(directory / "config.yml", False, installed=True), auth, interactive=not args.non_interactive)
             else:
                 from setup3ui.deploy.lifecycle import uninstall
 
@@ -830,14 +838,14 @@ def main(argv: list[str] | None = None) -> None:
                 if (
                     args.purge_data
                     and not args.yes
-                    and (not sys.stdin.isatty() or input("Type DELETE to remove saved data: ") != "DELETE")
+                    and (not can_prompt or input("Type DELETE to remove saved data: ") != "DELETE")
                 ):
                     raise ValueError("Data removal was not confirmed.")
                 with operation_lock():
                     directory = managed_directory(directory, allow_country_cache_only=args.purge_data)
                     uninstall(directory, purge=args.purge_data)
             return
-        if args.config is None and (args.action != "adopt" or not sys.stdin.isatty()):
+        if args.config is None and (args.action != "adopt" or not can_prompt):
             parser.error(f"{args.action} requires --config.")
         if args.docker_user:
             parser.error("--docker-user requires prepare-docker.")
@@ -956,7 +964,7 @@ def main(argv: list[str] | None = None) -> None:
             from setup3ui.deploy.managed import operation_lock
 
             if not args.yes and (
-                not sys.stdin.isatty()
+                not can_prompt
                 or input("Back up and replace the old Compose deployment? [y/N] ").strip().lower() not in {"yes", "y"}
             ):
                 raise ValueError("Adoption was not confirmed.")
@@ -983,7 +991,7 @@ def main(argv: list[str] | None = None) -> None:
                         from setup3ui.deploy.reconfigure import apply_config
 
                         auth = {key: value for key, value in config.items() if key in AUTH_FIELDS}
-                        options = {"interactive": not args.config}
+                        options = {"interactive": not args.non_interactive}
                         if args.force_role_conflicts:
                             options["force_role_conflicts"] = True
                         apply_config(
@@ -997,7 +1005,7 @@ def main(argv: list[str] | None = None) -> None:
                         print("Settings already match.")
                 else:
                     try:
-                        install(config, ports, source=args.backup_source, interactive=not args.config)
+                        install(config, ports, source=args.backup_source, interactive=not args.non_interactive)
                     except TransitActivationTimeout:
                         deploy_when_requested()
                         raise

@@ -372,6 +372,30 @@ class ReconfigureTests(TestCase):
         factory.assert_called_with("master.example.org", config["panel_port"], "/")
         factory.return_value.login.assert_called_once_with("operator", "fixture", "123456")
 
+    def test_login_prompts_missing_fields_when_auth_has_other_keys_and_respects_non_interactive(self) -> None:
+        with (
+            patch.object(reconfigure, "settings", return_value={}),
+            patch.object(reconfigure, "PanelAPI") as factory,
+            patch.object(reconfigure.sys.stdin, "isatty", return_value=True),
+            patch.object(reconfigure.getpass, "getpass", side_effect=["secret", "654321"]) as private_input,
+            patch("builtins.input", return_value="admin") as prompt,
+        ):
+            config = self.current | {"https": "certbot"}
+            factory.return_value.needs_two_factor.return_value = True
+            with self.assertRaisesRegex(ValueError, "Provide admin_username"):
+                self.authenticate(self.root, config, {"domain": "example.org"}, interactive=False)
+            prompt.assert_not_called()
+            private_input.assert_not_called()
+
+            with self.assertRaisesRegex(ValueError, "2FA need a terminal"):
+                self.authenticate(
+                    self.root, config, {"admin_username": "admin", "admin_password": "secret"}, interactive=False,
+                )
+            private_input.assert_not_called()
+
+            self.authenticate(self.root, config, {"domain": "example.org"}, interactive=True)
+        factory.return_value.login.assert_called_once_with("admin", "secret", "654321")
+
     def test_transport_changes_keep_clients_and_reality_keys_when_restarting_xray(self) -> None:
         current = self.current | {
             "reality": True, "direct_xhttp": True, "reality_tag": "tcp-existing",

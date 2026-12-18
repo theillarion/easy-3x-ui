@@ -54,14 +54,16 @@ def _login(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], 
     port = 443 if config["https"] == "caddy" else config["panel_port"]
     api = PanelAPI(config["panel_domain"], port, database.get("webBasePath") or "/")
     username, password = auth.get("admin_username"), auth.get("admin_password")
-    if interactive and sys.stdin.isatty() and not auth:
-        username = input("Current panel username: ").strip()
-        password = getpass.getpass("Current panel password: ")
+    if interactive and sys.stdin.isatty():
+        if not isinstance(username, str) or not username:
+            username = input("Current panel username: ").strip()
+        if not isinstance(password, str) or not password:
+            password = getpass.getpass("Current panel password: ")
     if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
         raise ValueError("Provide admin_username and admin_password for panel API changes.")
     code = ""
     if api.needs_two_factor():
-        if not sys.stdin.isatty():
+        if not interactive or not sys.stdin.isatty():
             raise ValueError("Panel API changes on a panel with 2FA need a terminal.")
         code = getpass.getpass("Current 2FA code: ")
     api.login(username, password, code)
