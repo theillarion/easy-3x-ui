@@ -23,7 +23,7 @@ def _public_address(host: str) -> str | None:
     except OSError:
         return None
     addresses = {ip_address(record[4][0]) for record in records}
-    public = sorted((address for address in addresses if address.is_global), key=lambda address: (-address.version, int(address)))
+    public = sorted((address for address in addresses if address.is_global), key=lambda address: (address.version, int(address)))
     return str(public[0]) if public else None
 
 

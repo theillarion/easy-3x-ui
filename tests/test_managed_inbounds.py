@@ -44,6 +44,24 @@ class ManagedInboundTests(TestCase):
                 ip.return_value = "8.8.4.4"
                 self.assertEqual(geo.country_flag("example.org", directory), "🌐")
 
+    def test_public_address_prefers_ipv4_over_ipv6(self) -> None:
+        with patch.object(
+            geo.socket,
+            "getaddrinfo",
+            return_value=[
+                (0, 0, 0, "", ("2a0c:5d00:3006::1", 0, 0, 0)),
+                (0, 0, 0, "", ("10.0.0.1", 0)),
+                (0, 0, 0, "", ("185.174.136.135", 0)),
+            ],
+        ):
+            self.assertEqual(geo._public_address("en3.example.org"), "185.174.136.135")
+        with patch.object(
+            geo.socket,
+            "getaddrinfo",
+            return_value=[(0, 0, 0, "", ("2a0c:5d00:3006::1", 0, 0, 0))],
+        ):
+            self.assertEqual(geo._public_address("en3.example.org"), "2a0c:5d00:3006::1")
+
     def test_panel_uses_adopted_tcp_host_and_adds_xhttp_once(self) -> None:
         tcp = {"id": 11, "nodeId": 2, "tag": "n2-in-8444-tcp", "port": 8444, "protocol": "vless",
                "streamSettings": {"network": "tcp", "security": "reality"}}
