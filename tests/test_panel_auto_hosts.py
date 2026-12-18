@@ -278,3 +278,44 @@ class PanelAutoHostsTests(TestCase):
             )
         passed_cfg = apply_rep.call_args.kwargs["config"]
         self.assertEqual(passed_cfg["panel_nodes"][0]["url"], "https://new.example.org:443/p/")
+
+    def test_discover_node_host_endpoints_uses_direct_port_for_certbot_inbounds(self) -> None:
+        node_opt = {"name": "eu-1", "url": "https://master.eu1.example.org:2053/p/"}
+        remote = [
+            {
+                "id": 1,
+                "protocol": "vless",
+                "port": 33744,
+                "listen": "",
+                "tag": "in-33744-tcp",
+                "streamSettings": json.dumps(
+                    {
+                        "network": "tcp",
+                        "security": "reality",
+                        "externalProxy": [{"dest": "eu1.example.org", "port": 33744}],
+                    }
+                ),
+            },
+            {
+                "id": 2,
+                "protocol": "vless",
+                "port": 33745,
+                "listen": "",
+                "tag": "in-33745-xhttp",
+                "streamSettings": json.dumps(
+                    {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "externalProxy": [{"dest": "eu1.example.org", "port": 33745}],
+                    }
+                ),
+            },
+        ]
+        endpoints = managed_inbounds.discover_node_host_endpoints(node_opt, remote_inbounds=remote)
+        self.assertEqual(
+            endpoints,
+            [
+                ("tcp", 33744, "eu1.example.org", 33744, None),
+                ("xhttp", 33745, "eu1.example.org", 33745, None),
+            ],
+        )

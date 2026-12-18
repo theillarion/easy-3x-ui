@@ -92,8 +92,8 @@ def discover_node_host_endpoints(
     *,
     remote_inbounds: Sequence[Mapping[str, Any]] | None = None,
     address_override: str | None = None,
-    tcp_port: int = 443,
-    xhttp_port: int = 8443,
+    tcp_port: int | None = None,
+    xhttp_port: int | None = None,
 ) -> list[tuple[str, int, str, int, str | None]]:
     """Inspect a node's managed inbounds via node-sync API and plan Host endpoints."""
     from setup3ui.panel.nodes import INBOUNDS, _remote_call, read_token
@@ -129,6 +129,7 @@ def discover_node_host_endpoints(
         stream = _decode_stream(item.get("streamSettings"))
         if stream.get("security") != "reality":
             continue
+        is_local_backend = item.get("listen") == "127.0.0.1"
         net = stream.get("network")
         if net in {"tcp", "raw"}:
             transport = "tcp"
@@ -138,7 +139,25 @@ def discover_node_host_endpoints(
                 label = pinned_host_remark(address, match.group(1))
             else:
                 continue
-            public_port = tcp_port
+            proxy_port = None
+            ext_proxy = stream.get("externalProxy")
+            if isinstance(ext_proxy, list) and ext_proxy and isinstance(ext_proxy[0], Mapping):
+                candidate = ext_proxy[0].get("port")
+                if type(candidate) is int and 1 <= candidate <= 65535:
+                    proxy_port = candidate
+            public_port = (
+                tcp_port
+                if tcp_port is not None
+                else (
+                    proxy_port
+                    if proxy_port is not None
+                    else (
+                        443
+                        if (is_local_backend or MANAGED_WARP_TAG.fullmatch(tag) or MANAGED_PINNED_TCP_TAG.fullmatch(tag) or port == 8444)
+                        else port
+                    )
+                )
+            )
         elif net == "xhttp":
             transport = "xhttp"
             if MANAGED_XHTTP_TAG.fullmatch(tag):
@@ -147,7 +166,11 @@ def discover_node_host_endpoints(
                 label = pinned_host_remark(address, match.group(1))
             else:
                 continue
-            public_port = xhttp_port
+            public_port = (
+                xhttp_port
+                if xhttp_port is not None
+                else (8443 if (is_local_backend or MANAGED_PINNED_XHTTP_TAG.fullmatch(tag) or tag != f"in-{port}-xhttp") else port)
+            )
         else:
             continue
         key = (transport, port)
@@ -216,8 +239,8 @@ def panel_host_changes(
                 discovered = discover_node_host_endpoints(
                     node_opt,
                     address_override=host["address"] if host else None,
-                    tcp_port=host["tcp_port"] if host else 443,
-                    xhttp_port=host["xhttp_port"] if host else 8443,
+                    tcp_port=host["tcp_port"] if host else None,
+                    xhttp_port=host["xhttp_port"] if host else None,
                 )
                 for transport, inbound_port, address, public_port, label in discovered:
                     if (transport, inbound_port) not in seen_ports:
