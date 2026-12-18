@@ -67,10 +67,14 @@ def panel_host_changes(
             raise ValueError(f"Expected one node named {host['node']} on the panel.")
         endpoints = [
             ("tcp", host["tcp_inbound_port"], host["tcp_port"]),
-            ("xhttp", host["xhttp_port"], host["xhttp_port"]),
+            ("xhttp", host["xhttp_inbound_port"], host["xhttp_port"]),
         ]
         if "warp_inbound_port" in host:
             endpoints.append(("tcp", host["warp_inbound_port"], host["warp_port"]))
+        for port in host.get("pinned_tcp_inbound_ports", ()):
+            endpoints.append(("tcp", port, host["tcp_port"]))
+        for port in host.get("pinned_xhttp_inbound_ports", ()):
+            endpoints.append(("xhttp", port, host["xhttp_port"]))
         for transport, inbound_port, public_port in endpoints:
             inbound = listener(inbounds, inbound_port, transport, "reality", node=matches[0]["id"])
             change = prepare_host(api, inbound["id"], host["address"], public_port, xhttp=transport == "xhttp")

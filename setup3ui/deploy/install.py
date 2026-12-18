@@ -33,10 +33,10 @@ from setup3ui.panel.discovery import discover_panels, show_panels
 from setup3ui.panel.health import (
     database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
 )
-from setup3ui.panel.inbounds import create_inbounds, default_reality_tag, default_warp_tag
-from setup3ui.panel.inbounds import write_host
+from setup3ui.panel.inbounds import create_inbounds, default_reality_tag, default_warp_tag, write_host
 from setup3ui.panel.managed_inbounds import panel_host_changes
 from setup3ui.panel.nodes import apply_nodes, check_node_files, prepare_nodes
+from setup3ui.panel.pinned import resolve_pinned_exits
 from setup3ui.panel.restore import settings
 from setup3ui.panel.roles import load_role_inputs
 from setup3ui.panel.tls import _backup_database, configure_panel_tls
@@ -88,6 +88,8 @@ def _verify_endpoints(
         verify_https(config["domain"], 443, "/", {200})
     if has_warp_inbound(config):
         verify_local_reality_target(config["warp_domain"], config["warp_local_target_port"], www_dir)
+    for pinned in resolve_pinned_exits(config, strict=False):
+        verify_local_reality_target(pinned.domain, pinned.local_target_port, www_dir)
 
 
 def install(
@@ -136,6 +138,7 @@ def install(
         domains.append(config["domain"])
     if has_warp_inbound(config):
         domains.append(config["warp_domain"])
+    domains.extend(pinned.domain for pinned in resolve_pinned_exits(config, strict=True))
     check_dns(domains)
     if not is_local_reality(config) and (config["reality"] or config["direct_xhttp"]):
         check_external_target_loop(config)

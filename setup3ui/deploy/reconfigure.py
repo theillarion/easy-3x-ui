@@ -3,6 +3,7 @@
 import getpass
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -10,7 +11,10 @@ from typing import Any
 
 from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
-from setup3ui.config import has_warp_inbound, is_local_reality, reality_sni_names, reality_target_address
+from setup3ui.config import (
+    has_caddy_xhttp_l4, has_pinned_exits, has_warp_inbound, is_local_reality, reality_sni_names,
+    reality_target_address,
+)
 from setup3ui.deploy.caddy import render_caddy
 from setup3ui.deploy.lifecycle import _panel_health
 from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_snapshot
@@ -29,11 +33,12 @@ from setup3ui.panel.clients import (
 )
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _cdn, _warp_reality, add_inbound, default_reality_tag, default_warp_tag, host_remark, inbound_remark,
-    prepare_host, write_host,
+    _cdn, _pinned_inbounds, _warp_reality, add_inbound, default_reality_tag, default_warp_tag,
+    disabled_configured_inbound_tags, host_remark, inbound_remark, prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
 from setup3ui.panel.nodes import apply_nodes, prepare_nodes
+from setup3ui.panel.pinned import resolve_pinned_exits
 from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import read_role_state, retag_role_state, write_role_state
 from setup3ui.panel.roles import load_role_inputs, with_transit_block
@@ -107,6 +112,21 @@ def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
 
 def _reload_caddy(directory: Path) -> None:
     compose(directory, "exec", "-T", "caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
+
+
+def _wait_port_released(port: int, *, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        holders = [
+            owners
+            for listener_port, _, owners in tcp_listeners()
+            if listener_port == port and (not owners or any(not owner.startswith("caddy ") for owner in owners))
+        ]
+        if not holders:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError(f"TCP port {port} was not released before reloading Caddy.")
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
 
 def check_same_role(current: Mapping[str, Any], desired: Mapping[str, Any]) -> None:
@@ -184,10 +204,40 @@ def apply_config(
             or desired["warp_local_target_port"] != current.get("warp_local_target_port")
         )
     )
+    current_pinned = resolve_pinned_exits(current, strict=False)
+    desired_pinned = resolve_pinned_exits(desired, strict=False)
+    current_pinned_by_tag = {item.outbound_tag: item for item in current_pinned}
+    desired_pinned_by_tag = {item.outbound_tag: item for item in desired_pinned}
+    added_pinned = [item for item in desired_pinned if item.outbound_tag not in current_pinned_by_tag]
+    migrating_xhttp_to_caddy = has_caddy_xhttp_l4(desired) and not has_caddy_xhttp_l4(current)
+    if has_caddy_xhttp_l4(desired) and (
+        not has_caddy_xhttp_l4(current)
+        or desired["direct_xhttp_backend_port"] != current.get("direct_xhttp_backend_port")
+    ):
+        needed_ports.add(desired["direct_xhttp_backend_port"])
+    for item in desired_pinned:
+        prev_pinned = current_pinned_by_tag.get(item.outbound_tag)
+        if item.tcp_backend_port is not None and (
+            prev_pinned is None or item.tcp_backend_port != prev_pinned.tcp_backend_port
+        ):
+            needed_ports.add(item.tcp_backend_port)
+        if item.xhttp_backend_port is not None and (
+            prev_pinned is None or item.xhttp_backend_port != prev_pinned.xhttp_backend_port
+        ):
+            needed_ports.add(item.xhttp_backend_port)
+        if prev_pinned is None or item.local_target_port != prev_pinned.local_target_port:
+            needed_ports.add(item.local_target_port)
+    need_pinned_stage = [
+        (item.domain, item.local_target_port)
+        for item in desired_pinned
+        if (prev_pinned := current_pinned_by_tag.get(item.outbound_tag)) is None
+        or item.domain != prev_pinned.domain
+        or item.local_target_port != prev_pinned.local_target_port
+    ] if desired["https"] == "caddy" else []
     for port, address, owners in tcp_listeners():
         if port in needed_ports:
             raise ValueError(f"TCP port {port} is in use at {address} by {', '.join(owners) or 'unknown owner'}.")
-        if (need_local_stage or need_warp_stage) and port == 80 and (
+        if (need_local_stage or need_warp_stage or need_pinned_stage) and port == 80 and (
             not owners or any(not owner.startswith("caddy ") for owner in owners)
         ):
             raise ValueError(
@@ -196,7 +246,12 @@ def apply_config(
     changed = {name for name in desired.keys() | current.keys() if desired.get(name) != current.get(name)}
     role = desired.get("role", "none")
     if role == "transit" and (
-        changed & LOCKED_TRANSIT_KEYS or added or (has_warp_inbound(current) and not has_warp_inbound(desired))
+        changed & LOCKED_TRANSIT_KEYS
+        or added
+        or (has_warp_inbound(current) and not has_warp_inbound(desired))
+        or (has_caddy_xhttp_l4(current) and not has_caddy_xhttp_l4(desired))
+        or (has_pinned_exits(current) and not has_pinned_exits(desired))
+        or bool(current_pinned_by_tag.keys() - desired_pinned_by_tag.keys())
     ):
         raise ValueError("Keep the existing client transports when reapplying a transit role.")
     for port in previous_cdns:
@@ -212,10 +267,11 @@ def apply_config(
     node_updates = []
     node_changes = False
     changes: list[dict[str, Any]] = []
+    enable_changes: dict[int, bool] = {}
     aliases: dict[str, str] = {}
     observed_tags: list[str] = []
     api = None
-    local_inbounds = current["reality"] or current["direct_xhttp"] or previous_cdns
+    local_inbounds = current["reality"] or current["direct_xhttp"] or previous_cdns or has_warp_inbound(current) or bool(current_pinned)
     flags: dict[str, str] = {}
     saved_tags: dict[str, str] = {}
     if local_inbounds or added or apply_role:
@@ -231,20 +287,29 @@ def apply_config(
             if old_tag != tag:
                 aliases[old_tag] = tag
             inbound["tag"] = tag
+            if "enable" in inbound and "enable" in previous and inbound["enable"] != previous["enable"]:
+                enable_changes[inbound["id"]] = bool(inbound["enable"])
             if inbound != previous:
                 changes.append(inbound)
 
         for name, xhttp in (("reality", False), ("direct_xhttp", True)):
             if not current[name]:
                 continue
-            port_key = "direct_xhttp_port" if xhttp else (
-                "reality_backend_port" if current["https"] == "caddy" else "reality_port"
+            current_port = (
+                (current["direct_xhttp_backend_port"] if has_caddy_xhttp_l4(current) else current["direct_xhttp_port"])
+                if xhttp
+                else current["reality_backend_port" if current["https"] == "caddy" else "reality_port"]
             )
-            previous = listener(inbounds, current[port_key], "xhttp" if xhttp else "tcp", "reality")
+            previous = listener(inbounds, current_port, "xhttp" if xhttp else "tcp", "reality")
             inbound = deepcopy(previous)
             transport_keys = TRANSPORT_KEYS - ({"reality_address"} if xhttp else {"direct_xhttp_path"})
             if changed & transport_keys:
                 _edit_reality(inbound, desired, is_xhttp=xhttp)
+            if xhttp:
+                inbound["enable"] = bool(desired.get("direct_xhttp_enabled", True))
+                if has_caddy_xhttp_l4(desired):
+                    inbound["listen"] = "127.0.0.1"
+                    inbound["port"] = desired["direct_xhttp_backend_port"]
             if role == "exit":
                 _ensure_exit_sniffing(inbound)
             remark = desired.get(f"{name}_remark", inbound["remark"])
@@ -255,7 +320,7 @@ def apply_config(
             if xhttp:
                 address = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
                 host = prepare_host(
-                    api, inbound["id"], address, current[port_key], xhttp=True,
+                    api, inbound["id"], address, desired["direct_xhttp_port"], xhttp=True,
                     previous_address=current.get("direct_xhttp_address"),
                 )
             elif desired["https"] == "caddy" and "reality_address" not in changed:
@@ -288,6 +353,56 @@ def apply_config(
                     host_changes.append(host)
         elif added_warp_inbound:
             saved_tags["warp_tag"] = desired.get("warp_tag", default_warp_tag(desired))
+
+        for item in desired_pinned:
+            prev_pinned = current_pinned_by_tag.get(item.outbound_tag)
+            if prev_pinned is None:
+                continue
+            if item.tcp_backend_port is not None and prev_pinned.tcp_backend_port is not None and item.tcp_tag is not None:
+                previous = listener(inbounds, prev_pinned.tcp_backend_port, "tcp", "reality")
+                inbound = deepcopy(previous)
+                stream = inbound["streamSettings"]
+                reality = stream["realitySettings"]
+                reality.update(
+                    serverNames=[item.domain],
+                    target=f"127.0.0.1:{item.local_target_port}",
+                )
+                reality.setdefault("settings", {}).update(serverName=item.domain)
+                proxies = stream.get("externalProxy")
+                if isinstance(proxies, list) and len(proxies) == 1:
+                    proxies[0].update(dest=desired["reality_address"], remark=host_remark(desired["reality_address"]))
+                inbound["listen"] = "127.0.0.1"
+                inbound["port"] = item.tcp_backend_port
+                inbound["enable"] = item.tcp_enabled
+                inbound["remark"] = inbound_remark(desired, item.tcp_remark, flags, flag_host=item.exit_address)
+                plan_inbound(inbound, previous, item.tcp_tag)
+                if "reality_address" not in changed:
+                    host = prepare_host(api, inbound["id"], desired["reality_address"], 443, xhttp=False)
+                    if host:
+                        host_changes.append(host)
+            if item.xhttp_backend_port is not None and prev_pinned.xhttp_backend_port is not None and item.xhttp_tag is not None:
+                previous = listener(inbounds, prev_pinned.xhttp_backend_port, "xhttp", "reality")
+                inbound = deepcopy(previous)
+                stream = inbound["streamSettings"]
+                reality = stream["realitySettings"]
+                reality.update(
+                    serverNames=[item.domain],
+                    target=f"127.0.0.1:{item.local_target_port}",
+                )
+                reality.setdefault("settings", {}).update(serverName=item.domain)
+                stream["xhttpSettings"]["path"] = desired["direct_xhttp_path"]
+                inbound["listen"] = "127.0.0.1"
+                inbound["port"] = item.xhttp_backend_port
+                inbound["enable"] = item.xhttp_enabled
+                inbound["remark"] = inbound_remark(desired, item.xhttp_remark, flags, flag_host=item.exit_address)
+                plan_inbound(inbound, previous, item.xhttp_tag)
+                address = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
+                host = prepare_host(
+                    api, inbound["id"], address, desired["direct_xhttp_port"], xhttp=True,
+                    previous_address=current.get("direct_xhttp_address"),
+                )
+                if host:
+                    host_changes.append(host)
 
         for port in sorted(previous_cdns):
             backend = next_cdns[port]
@@ -323,12 +438,20 @@ def apply_config(
     if apply_role:
         assert api is not None
         if role == "transit":
-            expected = [*observed_tags, saved_tags["warp_tag"]] if (local_inbounds and added_warp_inbound) else (
-                observed_tags if local_inbounds else None
+            added_tags = (
+                ([saved_tags["warp_tag"]] if added_warp_inbound else [])
+                + [tag for item in added_pinned for tag in item.inbound_tags]
+            )
+            adding_clients = bool(added_warp_inbound or added_pinned)
+            expected = (
+                [*observed_tags, *added_tags]
+                if (local_inbounds and adding_clients)
+                else (observed_tags if local_inbounds else None)
             )
             transit = prepare_transit(
                 directory, desired, inputs, api, force=force_role_conflicts,
-                expected_tags=expected, adding_clients=added_warp_inbound,
+                expected_tags=expected, adding_clients=adding_clients,
+                extra_allow_disabled=disabled_configured_inbound_tags(current),
             )
             role_update = transit.update
         else:
@@ -376,6 +499,8 @@ def apply_config(
         domains.append(desired["domain"])
     if caddy and has_warp_inbound(desired):
         domains.append(desired["warp_domain"])
+    if caddy:
+        domains.extend(item.domain for item in desired_pinned)
     check_dns(domains)
     if not is_local_reality(desired) and (changed & REALITY_SNI_KEYS) and (desired["reality"] or desired["direct_xhttp"]):
         check_external_target_loop(desired, require_resolution=True)
@@ -419,17 +544,19 @@ def apply_config(
         if certificate_changed:
             issue_certificate(directory, panel, subscription, desired["email"])
         staging_caddyfile = b""
-        if need_local_stage or need_warp_stage:
+        if need_local_stage or need_warp_stage or need_pinned_stage:
             stage_kwargs: dict[str, Any] = {}
             if need_local_stage:
                 stage_kwargs["staging_local_target"] = (desired["domain"], desired["reality_local_target_port"])
             if need_warp_stage:
                 stage_kwargs["staging_warp_local_target"] = (desired["warp_domain"], desired["warp_local_target_port"])
+            if need_pinned_stage:
+                stage_kwargs["staging_pinned_targets"] = need_pinned_stage
             staging_caddyfile = render_caddy(current, **stage_kwargs).encode()
             validate_caddy_bytes(staging_caddyfile)
         if caddy_changed:
             validate_caddy_bytes(new_caddyfile)
-        if need_local_stage or need_warp_stage:
+        if need_local_stage or need_warp_stage or need_pinned_stage:
             atomic_write(caddyfile, staging_caddyfile, 0o644)
             caddy_touched = True
             _reload_caddy(directory)
@@ -437,22 +564,32 @@ def apply_config(
                 verify_local_reality_target(desired["domain"], desired["reality_local_target_port"], directory / "www")
             if need_warp_stage:
                 verify_local_reality_target(desired["warp_domain"], desired["warp_local_target_port"], directory / "www")
+            for pinned_domain, pinned_port in need_pinned_stage:
+                verify_local_reality_target(pinned_domain, pinned_port, directory / "www")
 
-        def create_warp_inbound() -> None:
+        adding_transit_clients = bool(added_warp_inbound or added_pinned)
+
+        def create_transit_clients() -> None:
             assert api is not None
             image = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))["services"]["panel"]["image"]
-            inbound = _warp_reality(image, dict(desired) | saved_tags)
-            inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
-            mark_database_write()
-            add_inbound(api, inbound, desired)
+            if added_warp_inbound:
+                inbound = _warp_reality(image, dict(desired) | saved_tags)
+                inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
+                mark_database_write()
+                add_inbound(api, inbound, desired)
+            for item in added_pinned:
+                for inbound, flag_host in _pinned_inbounds(image, desired, item):
+                    inbound["remark"] = inbound_remark(desired, inbound["remark"], flags, flag_host=flag_host)
+                    mark_database_write()
+                    add_inbound(api, inbound, desired)
             api.call("panel/api/server/restartXrayService", {})
 
-        if transit and not aliases and (transit.transition or transit.update.changes_settings or added_warp_inbound):
+        if transit and not aliases and (transit.transition or transit.update.changes_settings or adding_transit_clients):
             assert api is not None
             try:
                 role_update = apply_transit(
                     directory, api, transit,
-                    enable_clients=create_warp_inbound if added_warp_inbound else None,
+                    enable_clients=create_transit_clients if adding_transit_clients else None,
                     before_write=mark_database_write,
                 )
             except TransitActivationTimeout as exc:
@@ -472,6 +609,13 @@ def apply_config(
             for inbound in changes:
                 mark_database_write()
                 api.call(f"panel/api/inbounds/update/{inbound['id']}", inbound, sensitive=True, write=True)
+                if inbound["id"] in enable_changes:
+                    api.call(
+                        f"panel/api/inbounds/setEnable/{inbound['id']}",
+                        {"enable": enable_changes[inbound["id"]]},
+                        sensitive=True,
+                        write=True,
+                    )
             for port in sorted(added):
                 mark_database_write()
                 inbound = _cdn(next_cdns[port], desired)
@@ -481,8 +625,14 @@ def apply_config(
             observed = {item["id"]: item for item in read_inbounds(api)}
             for inbound in changes:
                 current_item = observed.get(inbound["id"], {})
-                if any(current_item.get(key) != inbound[key] for key in ("tag", "remark")):
-                    raise ValueError(f"3x-ui did not retain the inbound tag or remark for ID {inbound['id']}.")
+                if any(
+                    current_item.get(key) != inbound[key]
+                    for key in ("tag", "remark", "enable", "port", "listen")
+                    if key in inbound and (key != "enable" or "enable" in current_item)
+                ):
+                    raise ValueError(
+                        f"3x-ui did not retain inbound settings (tag, remark, enable, port, listen) for ID {inbound['id']}."
+                    )
                 if role == "exit" and (current_item.get("sniffing") or {}).get("routeOnly") is not False:
                     raise ValueError(f"3x-ui did not retain sniffing.routeOnly: false for ID {inbound['id']}.")
         if aliases:
@@ -498,11 +648,11 @@ def apply_config(
             if transit is not None:
                 transit = prepare_transit(
                     directory, desired, inputs, api, force=force_role_conflicts,
-                    adding_clients=added_warp_inbound,
+                    adding_clients=adding_transit_clients,
                 )
                 role_update = apply_transit(
                     directory, api, transit,
-                    enable_clients=create_warp_inbound if added_warp_inbound else None,
+                    enable_clients=create_transit_clients if adding_transit_clients else None,
                     before_write=mark_database_write,
                 )
             elif role_update is not None:
@@ -532,6 +682,8 @@ def apply_config(
             )
             compose(directory, "up", "-d", "--no-deps", "panel")
         if caddy_changed:
+            if migrating_xhttp_to_caddy:
+                _wait_port_released(desired["direct_xhttp_port"])
             atomic_write(caddyfile, new_caddyfile, 0o644)
             caddy_touched = True
             _reload_caddy(directory)

@@ -351,7 +351,7 @@ class RuntimeRoleTests(TestCase):
             self.certs = self.directory / "certs" / "live" / hostname
             try:
                 config = self.install_role(
-                    role, **(overrides | {"direct_xhttp": True, "direct_xhttp_port": free_port()}),
+                    role, **(overrides | {"direct_xhttp": True, "direct_xhttp_enabled": True, "direct_xhttp_port": free_port()}),
                     direct_xhttp_address=hostname, panel_domain=hostname, xui_settings_file=self.xui_file(subEnable=False),
                 )
                 lifecycle._panel_health(self.directory, config)
@@ -721,7 +721,8 @@ class RuntimeRoleTests(TestCase):
 
     def test_exit_provisions_and_exports_one_client_and_cli_adds_another(self) -> None:
         config = self.install_role(
-            "exit", reality=True, direct_xhttp=True, reality_port=free_port(), direct_xhttp_port=free_port(),
+            "exit", reality=True, direct_xhttp=True, direct_xhttp_enabled=True,
+            reality_port=free_port(), direct_xhttp_port=free_port(),
         )
         path = self.directory / "outbounds" / "ru1-transit.json"
         api = self.api(config)
@@ -994,7 +995,7 @@ class RuntimeRoleTests(TestCase):
             self.certs = node_dir / "certs" / "live" / hostname
             try:
                 node_cfg = self.install_role(
-                    "exit", reality=True, direct_xhttp=True, reality_port=shared_tcp_port,
+                    "exit", reality=True, direct_xhttp=True, direct_xhttp_enabled=True, reality_port=shared_tcp_port,
                     reality_address=hostname, direct_xhttp_address=hostname,
                     direct_xhttp_port=shared_xhttp_port, panel_domain=hostname,
                     xui_settings_file=self.xui_file(subEnable=False),

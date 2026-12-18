@@ -19,10 +19,12 @@
 ### Добавлено
 
 - Маршрут через Cloudflare WARP по цепочке `client → RU (transit) → EN (exit) → WARP`: поддержка `warp`, `warp_outbound_file`, авторегистрации 3x-ui WARP, служебного клиента `ru1-warp`, выделенного инбаунда `AUTO WARP` на `:443` (`warp.<domain>`) с балансировщиком `proxy-warp` и привязки `subscription_hosts[].warp_inbound_port` (`F-004`).
+- Выделенные транзитные маршруты к каждой `exit`-ноде (`#FLAG TRANSIT сервер` на `:443` и `#FLAG TRANSIT FAILBACK сервер` на `:8443` по SNI `<exit-slug>.<domain>`) с мультиплексированием `:8443` за Caddy Layer 4 и подробной документацией [внутренней архитектуры](docs/architecture.md) (`F-005`).
 
 ### Изменено
 
 - Для роли `exit` выход `direct` (`freedom`) использует `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` при dual-stack `dns.json`, а управляемые инбаунды роли `exit` получают `sniffing.routeOnly: false` при установке и повторном применении (`F-003`).
+- Явные дефолты состояния `FAILBACK`-инбаундов: `DIRECT FAILBACK` (`roles/exit.yml`: `direct_xhttp_enabled: false`) и `#FLAG TRANSIT FAILBACK` (`roles/transit.yml`: `pinned_exits_failback_enabled: false`) создаются в 3x-ui с готовыми ключами и Xray-маршрутами, но выключены по умолчанию (`F-005`).
 
 ## [0.5.0] - 2026-12-18
 

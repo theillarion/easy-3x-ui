@@ -432,11 +432,13 @@ class ReconfigureTests(TestCase):
         ext_cfg = validate_config({
             "role": "transit", "domain": "ru1.example.org", "email": "fixture@example.org",
             "install_dir": str(self.root), "reality_sni_mode": "external",
-            "reality_sni": ["www.microsoft.com"], "transit": {"outbound_files": [str(outbound)]},
+            "reality_sni": ["www.microsoft.com"], "pinned_exits_enabled": False,
+            "transit": {"outbound_files": [str(outbound)]},
         })
         loc_cfg = validate_config({
             "role": "transit", "domain": "ru1.example.org", "email": "fixture@example.org",
             "install_dir": str(self.root), "reality_sni_mode": "local",
+            "pinned_exits_enabled": False,
             "transit": {"outbound_files": [str(outbound)]},
         })
         ext_caddy = render_caddy(ext_cfg)
@@ -609,6 +611,7 @@ class ReconfigureTests(TestCase):
         self.assertEqual(updates, ["panel/api/inbounds/update/1", "panel/api/inbounds/update/2"])
         self.assertFalse(entries[0]["sniffing"]["routeOnly"])
         self.assertFalse(entries[1]["sniffing"]["routeOnly"])
+        self.assertFalse(entries[1]["enable"])
         self.assertTrue(json.loads(entries[2]["sniffing"])["routeOnly"])
         self.assertEqual(entries[0]["settings"]["clients"], [{"id": "c1-uuid", "email": "c1"}])
 

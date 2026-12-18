@@ -24,6 +24,7 @@ DEFAULTS = {
     "subscription_port": 2096,
     "reality": False,
     "direct_xhttp": False,
+    "direct_xhttp_enabled": True,
     "reality_port": 443,
     "reality_backend_port": 8444,
     "direct_xhttp_port": 8443,
@@ -64,6 +65,11 @@ OPTIONAL_FIELDS = {
     "reality_remark",
     "direct_xhttp_remark",
     "direct_xhttp_address",
+    "direct_xhttp_enabled",
+    "direct_xhttp_backend_port",
+    "pinned_exits_enabled",
+    "pinned_exits_failback_enabled",
+    "pinned_exits",
     "subscription_hosts",
     "panel_nodes",
     "warp",
@@ -81,6 +87,7 @@ OPTIONAL_FIELDS = {
 ROLES = ("none", "panel", "transit", "exit")
 REALITY_SNI_MODES = ("local", "external")
 DEFAULT_LOCAL_TARGET_PORT = 9443
+DEFAULT_DIRECT_XHTTP_BACKEND_PORT = 8446
 DEFAULT_WARP_BACKEND_PORT = 8445
 DEFAULT_WARP_LOCAL_TARGET_PORT = 9444
 DEFAULT_WARP_REMARK = "🇪🇺 AUTO WARP сервер"
@@ -147,6 +154,10 @@ def read_config(
     raw = read_config_yaml(path)
     if installed and isinstance(raw, dict):
         raw.setdefault("nftguard", {"enabled": False})
+        if raw.get("role") == "exit":
+            raw.setdefault("direct_xhttp_enabled", True)
+        if raw.get("role") == "transit":
+            raw.setdefault("pinned_exits_enabled", False)
     return validate_config(raw, force, restoring=installed or restoring)
 
 
@@ -180,7 +191,9 @@ def role_defaults(role: str, directory: Path) -> dict[str, Any]:
     profile = role_profile(role, role_asset_root(directory))
     if role in {"transit", "exit"}:
         bundled = role_profile(role, ASSETS)
-        fields = ["reality_remark", "direct_xhttp_remark"]
+        fields = ["reality_remark", "direct_xhttp_remark", "direct_xhttp_enabled"]
+        if role == "transit":
+            fields.extend(["pinned_exits_enabled", "pinned_exits_failback_enabled"])
         if role == "exit":
             fields.extend(["exit_client", "warp", "warp_endpoint", "warp_exit_client"])
         profile = {key: bundled[key] for key in fields if key in bundled} | profile
@@ -219,7 +232,7 @@ def validate_config(
             value = config[field]
             if not isinstance(value, str) or not value.strip() or any(c in value for c in "\0\r\n"):
                 raise ValueError(f"{field} must be a non-empty string.")
-    for field in ("reality", "direct_xhttp"):
+    for field in ("reality", "direct_xhttp", "direct_xhttp_enabled"):
         if type(config[field]) is not bool:
             raise ValueError(f"{field} must be true or false.")
     if "xui_settings_file" in config:
@@ -267,6 +280,12 @@ def validate_config(
                 raise ValueError("REALITY SNI names must differ from the Caddy site names.")
             if has_warp_inbound(config) and config["warp_domain"] in sni_names:
                 raise ValueError("warp_domain must differ from reality_sni.")
+            if role == "transit":
+                from setup3ui.panel.pinned import resolve_pinned_exits
+
+                for pinned in resolve_pinned_exits(config, strict=False):
+                    if pinned.domain in sni_names:
+                        raise ValueError("Pinned exit domains must differ from reality_sni.")
         if "reality_target" in config:
             target = config["reality_target"]
             if not isinstance(target, str) or ":" not in target:
@@ -289,8 +308,32 @@ def validate_config(
         config["subscription_hosts"] = _subscription_hosts(config, force)
     if "panel_nodes" in config:
         config["panel_nodes"] = _panel_nodes(config, force)
+    if role == "transit":
+        from setup3ui.panel.pinned import resolve_pinned_exits
+
+        resolve_pinned_exits(config, strict=False)
     port_plan(config)
     return config
+
+
+def has_caddy_xhttp_l4(config: Mapping[str, Any]) -> bool:
+    """Return whether transit multiplexes direct XHTTP REALITY behind Caddy Layer 4."""
+    return (
+        config.get("role") == "transit"
+        and config.get("https") == "caddy"
+        and bool(config.get("direct_xhttp"))
+        and bool(config.get("pinned_exits_enabled"))
+    )
+
+
+def has_pinned_exits(config: Mapping[str, Any]) -> bool:
+    """Return whether transit exposes per-exit pinned REALITY inbounds behind Caddy Layer 4."""
+    return (
+        config.get("role") == "transit"
+        and config.get("https") == "caddy"
+        and bool(config.get("pinned_exits_enabled"))
+        and bool((config.get("transit") or {}).get("outbound_files"))
+    )
 
 
 def has_warp_inbound(config: Mapping[str, Any]) -> bool:
@@ -425,8 +468,11 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
         "warp_inbound", "warp_domain", "warp_backend_port", "warp_local_target_port",
         "warp_remark", "warp_tag", "warp_address",
     )
+    transit_pinned_fields = (
+        "direct_xhttp_backend_port", "pinned_exits_enabled", "pinned_exits_failback_enabled", "pinned_exits",
+    )
     if role != "transit":
-        for field in transit_warp_fields:
+        for field in (*transit_warp_fields, *transit_pinned_fields):
             if field in config:
                 raise ValueError(f"{field} requires the transit role.")
     if role == "panel" and has_inbounds:
@@ -488,6 +534,38 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
                 config.pop(field, None)
         if not files and not warp_files and not (transit["allow_pending_exits"] or restoring):
             raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
+        for field in ("pinned_exits_enabled", "pinned_exits_failback_enabled"):
+            if type(config.setdefault(field, False)) is not bool:
+                raise ValueError(f"{field} must be true or false.")
+        if config["https"] != "caddy":
+            if explicit.get("pinned_exits_enabled") is True:
+                raise ValueError("pinned_exits_enabled requires role: transit with https: caddy.")
+            config["pinned_exits_enabled"] = False
+        if config["pinned_exits_enabled"]:
+            if "domain" not in config and "pinned_exits" not in explicit:
+                raise ValueError("pinned_exits_enabled requires domain.")
+            if "pinned_exits" in config:
+                from setup3ui.panel.pinned import validate_pinned_overrides
+
+                config["pinned_exits"] = validate_pinned_overrides(config["pinned_exits"], force=force)
+            if has_caddy_xhttp_l4(config):
+                config.setdefault("direct_xhttp_backend_port", DEFAULT_DIRECT_XHTTP_BACKEND_PORT)
+            else:
+                if "direct_xhttp_backend_port" in explicit:
+                    raise ValueError(
+                        "direct_xhttp_backend_port requires transit with Caddy, direct_xhttp: true, "
+                        "and pinned_exits_enabled: true."
+                    )
+                config.pop("direct_xhttp_backend_port", None)
+        else:
+            if "direct_xhttp_backend_port" in explicit:
+                raise ValueError("direct_xhttp_backend_port requires pinned_exits_enabled: true.")
+            if "pinned_exits" in explicit:
+                raise ValueError("pinned_exits requires pinned_exits_enabled: true.")
+            if explicit.get("pinned_exits_failback_enabled") is True:
+                raise ValueError("pinned_exits_failback_enabled requires pinned_exits_enabled: true.")
+            config.pop("direct_xhttp_backend_port", None)
+            config.pop("pinned_exits", None)
 
 
 def _exit_client(raw: object, force: bool, *, field_label: str = "exit_client") -> dict[str, Any] | bool:
@@ -696,7 +774,11 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
         if not isinstance(value, dict):
             raise ValueError(f"{label} must be a mapping.")
         item = _clean_fields(
-            value, {"node", "address", "tcp_port", "xhttp_port", "tcp_inbound_port", "warp_inbound_port", "warp_port"},
+            value,
+            {
+                "node", "address", "tcp_port", "xhttp_port", "tcp_inbound_port", "xhttp_inbound_port",
+                "warp_inbound_port", "warp_port", "pinned_tcp_inbound_ports", "pinned_xhttp_inbound_ports",
+            },
             label, force,
         )
         node = item.get("node")
@@ -708,6 +790,9 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
             port = item.setdefault(key, default)
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError(f"{label}.{key} must be a port between 1 and 65535.")
+        xhttp_inbound_port = item.setdefault("xhttp_inbound_port", item["xhttp_port"])
+        if type(xhttp_inbound_port) is not int or not 1 <= xhttp_inbound_port <= 65535:
+            raise ValueError(f"{label}.xhttp_inbound_port must be a port between 1 and 65535.")
         if "warp_inbound_port" in item:
             item.setdefault("warp_port", item["tcp_port"])
             for key in ("warp_inbound_port", "warp_port"):
@@ -716,6 +801,15 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
                     raise ValueError(f"{label}.{key} must be a port between 1 and 65535.")
         elif "warp_port" in item:
             raise ValueError(f"{label}.warp_port requires {label}.warp_inbound_port.")
+        for key in ("pinned_tcp_inbound_ports", "pinned_xhttp_inbound_ports"):
+            if key in item:
+                ports_list = item[key]
+                if (
+                    not isinstance(ports_list, list)
+                    or any(type(port) is not int or not 1 <= port <= 65535 for port in ports_list)
+                    or len(set(ports_list)) != len(ports_list)
+                ):
+                    raise ValueError(f"{label}.{key} must be a list of unique ports between 1 and 65535.")
         hosts.append(item)
     return hosts
 
@@ -761,7 +855,20 @@ def port_plan(config: Mapping[str, Any]) -> dict[str, int]:
         ports["WARP TCP REALITY"] = config["warp_backend_port"]
         ports["WARP local target"] = config["warp_local_target_port"]
     if config["direct_xhttp"]:
-        ports["Direct XHTTP REALITY"] = config["direct_xhttp_port"]
+        if has_caddy_xhttp_l4(config):
+            ports["Caddy XHTTP L4"] = config["direct_xhttp_port"]
+            ports["Direct XHTTP REALITY"] = config["direct_xhttp_backend_port"]
+        else:
+            ports["Direct XHTTP REALITY"] = config["direct_xhttp_port"]
+    if has_pinned_exits(config):
+        from setup3ui.panel.pinned import resolve_pinned_exits
+
+        for pinned in resolve_pinned_exits(config, strict=False):
+            if pinned.tcp_backend_port is not None:
+                ports[f"Pinned {pinned.slug} TCP REALITY"] = pinned.tcp_backend_port
+            if pinned.xhttp_backend_port is not None:
+                ports[f"Pinned {pinned.slug} XHTTP REALITY"] = pinned.xhttp_backend_port
+            ports[f"Pinned {pinned.slug} local target"] = pinned.local_target_port
     ports.update({f"CDN {i + 1} backend": cdn["port"] for i, cdn in enumerate(config["cdn"])})
     owners: dict[int, str] = {}
     for label, port in ports.items():

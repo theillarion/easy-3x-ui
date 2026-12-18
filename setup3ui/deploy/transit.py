@@ -11,7 +11,7 @@ from setup3ui.deploy.role_apply import (
     RoleUpdate, check_xray, prepare_role, revise_xray_template, verify_running_xray, write_role, write_xray,
 )
 from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
-from setup3ui.panel.inbounds import configured_inbound_tags, verify_transit_inbounds
+from setup3ui.panel.inbounds import configured_inbound_tags, disabled_configured_inbound_tags, verify_transit_inbounds
 from setup3ui.panel.role_state import TRANSIT_PHASE, blocked_transit_plan, refresh_blocked_transit_state
 from setup3ui.panel.roles import RoleInputs, with_transit_block
 
@@ -34,6 +34,7 @@ class TransitUpdate:
     exits: frozenset[str]
     transition: bool
     warp_exits: frozenset[str] = frozenset()
+    allow_disabled: frozenset[str] = frozenset()
 
 
 class TransitActivationTimeout(ValueError):
@@ -55,11 +56,15 @@ def prepare_transit(
     force: bool = False,
     expected_tags: Sequence[str] | None = None,
     adding_clients: bool = False,
+    extra_allow_disabled: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> TransitUpdate:
     """Validate both transit phases before the initial panel write."""
     tags = list(expected_tags) if expected_tags is not None else configured_inbound_tags(config, verify_sniffing=fresh)
+    allow_disabled = frozenset(disabled_configured_inbound_tags(config))
     tags = verify_transit_inbounds(
-        api.call(INBOUNDS, sensitive=True), tags, require_expected=not (fresh or adding_clients),
+        api.call(INBOUNDS, sensitive=True), tags,
+        require_expected=not (fresh or adding_clients),
+        allow_disabled=allow_disabled | frozenset(extra_allow_disabled),
     )
     if not (inputs.outbounds or inputs.warp_outbounds) and not config["transit"]["allow_pending_exits"]:
         raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
@@ -69,7 +74,7 @@ def prepare_transit(
     any_exits = bool(exits or warp_exits)
     transition = fresh or update.changes_xray or bool(any_exits and update.previous.get(TRANSIT_PHASE) == "blocked")
     if not any_exits:
-        return TransitUpdate(update, update.plan.template, update, tags, exits, transition, warp_exits)
+        return TransitUpdate(update, update.plan.template, update, tags, exits, transition, warp_exits, allow_disabled)
     guarded = revise_xray_template(update.current_template, with_transit_block(update.current_template, tags))
     blocked = blocked_transit_plan(update.plan, tags)
     staged = replace(update, plan=replace(blocked, template=revise_xray_template(guarded, blocked.template)))
@@ -78,11 +83,11 @@ def prepare_transit(
             check_xray(directory, guarded)
         if staged.plan.template != guarded:
             check_xray(directory, staged.plan.template)
-    return TransitUpdate(update, guarded, staged, tags, exits, transition, warp_exits)
+    return TransitUpdate(update, guarded, staged, tags, exits, transition, warp_exits, allow_disabled)
 
 
-def _verify_client_scope(api: PanelAPI, tags: Sequence[str]) -> None:
-    actual = verify_transit_inbounds(api.call(INBOUNDS, sensitive=True), tags)
+def _verify_client_scope(api: PanelAPI, tags: Sequence[str], allow_disabled: frozenset[str] = frozenset()) -> None:
+    actual = verify_transit_inbounds(api.call(INBOUNDS, sensitive=True), tags, allow_disabled=allow_disabled)
     if list(tags) != actual:
         new = ", ".join(sorted(set(actual) - set(tags)))
         raise ValueError(f"Transit client inbounds changed during application: {new}. Reapply the configuration.")
@@ -162,11 +167,11 @@ def apply_transit(
     verify_blocked(api, prepared.tags)
     if enable_clients is not None:
         enable_clients()
-        _verify_client_scope(api, prepared.tags)
+        _verify_client_scope(api, prepared.tags, prepared.allow_disabled)
         verify_blocked(api, prepared.tags)
 
     if enable_clients is None:
-        _verify_client_scope(api, prepared.tags)
+        _verify_client_scope(api, prepared.tags, prepared.allow_disabled)
 
     if prepared.exits or prepared.warp_exits:
         stage = prepared.staged
@@ -183,7 +188,7 @@ def apply_transit(
             if update.previous.get(TRANSIT_PHASE) == "blocked" and prepared.guarded != update.current_template:
                 # Restoring an older pending scope could leave new GUI inbounds uncovered.
                 write_template(stage.plan.template, prepared.guarded)
-                _verify_client_scope(api, prepared.tags)
+                _verify_client_scope(api, prepared.tags, prepared.allow_disabled)
                 verify_blocked(api, prepared.tags)
                 refreshed = replace(update, plan=replace(
                     update.plan, template=prepared.guarded, settings={},
@@ -194,7 +199,7 @@ def apply_transit(
                 write_role(directory, api, replace(stage, current_template=stage.plan.template), before_write=before_write)
                 verify_blocked(api, prepared.tags)
             raise TransitActivationTimeout(stage)
-        _verify_client_scope(api, prepared.tags)
+        _verify_client_scope(api, prepared.tags, prepared.allow_disabled)
         write_template(stage.plan.template, update.plan.template)
 
     # Xray is already in the final state. A settings update may reload the panel.

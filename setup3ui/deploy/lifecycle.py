@@ -34,6 +34,7 @@ from setup3ui.panel.nodes import (
     apply_node_remove, apply_node_replace, apply_nodes, check_node_files, prepare_node_remove,
     prepare_node_replace, prepare_nodes,
 )
+from setup3ui.panel.pinned import resolve_pinned_exits
 from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import TRANSIT_PHASE, read_role_state
 from setup3ui.panel.roles import load_role_inputs
@@ -61,6 +62,8 @@ def _panel_health(directory: Path, config: Mapping[str, Any]) -> None:
         verify_https(config["domain"], 443, "/", {200})
     if has_warp_inbound(config):
         verify_local_reality_target(config["warp_domain"], config["warp_local_target_port"], directory / "www")
+    for pinned in resolve_pinned_exits(config, strict=False):
+        verify_local_reality_target(pinned.domain, pinned.local_target_port, directory / "www")
 
 
 def _image_id(name: str) -> str:

@@ -11,6 +11,7 @@ from typing import Any, Never
 from setup3ui import ASSETS
 from setup3ui.config import has_warp_inbound, merge_config, role_asset_root, role_profile
 from setup3ui.panel.inbounds import configured_inbound_tags, default_warp_tag
+from setup3ui.panel.pinned import resolve_pinned_exits
 from setup3ui.panel.xui_settings import SettingValue, read_xui_settings
 
 MATCHERS = {
@@ -31,6 +32,9 @@ TRANSIT_ROUTE_TAG = "easy-3x-ui-transit-route"
 TRANSIT_WARP_BLOCK_TAG = "easy-3x-ui-transit-warp-block"
 TRANSIT_WARP_ROUTE_TAG = "easy-3x-ui-transit-warp-route"
 TRANSIT_WARP_RU_BLOCKED_TAG = "easy-3x-ui-transit-warp-ru-blocked"
+TRANSIT_PINNED_BLOCK_PREFIX = "easy-3x-ui-transit-pinned-block-"
+TRANSIT_PINNED_ROUTE_PREFIX = "easy-3x-ui-transit-pinned-route-"
+TRANSIT_PINNED_RU_BLOCKED_PREFIX = "easy-3x-ui-transit-pinned-ru-blocked-"
 EXIT_WARP_ROUTE_TAG = "easy-3x-ui-exit-warp-route"
 XRAY_REVISION_PREFIX = "easy-3x-ui-revision-"
 TRANSIT_PROBE_URL = "https://www.google.com/generate_204"
@@ -179,7 +183,14 @@ def load_role_inputs(config: Mapping[str, Any]) -> RoleInputs:
             TRANSIT_BLOCK_TAG, TRANSIT_ROUTE_TAG, TRANSIT_WARP_BLOCK_TAG,
             TRANSIT_WARP_ROUTE_TAG, TRANSIT_WARP_RU_BLOCKED_TAG,
         }
-        if any(rule.get("ruleTag") in reserved for rule in inputs.rules):
+        reserved_prefixes = (
+            TRANSIT_PINNED_BLOCK_PREFIX, TRANSIT_PINNED_ROUTE_PREFIX, TRANSIT_PINNED_RU_BLOCKED_PREFIX,
+        )
+        if any(
+            rule.get("ruleTag") in reserved
+            or (isinstance(rule.get("ruleTag"), str) and rule["ruleTag"].startswith(reserved_prefixes))
+            for rule in inputs.rules
+        ):
             raise ValueError("routing_file uses a transit ruleTag reserved by the installer.")
         inputs.outbounds = [
             _outbound(path, index, inputs.files) for index, path in enumerate(config["transit"]["outbound_files"])
@@ -191,6 +202,7 @@ def load_role_inputs(config: Mapping[str, Any]) -> RoleInputs:
         tags = [outbound["tag"] for outbound in [*inputs.outbounds, *inputs.warp_outbounds]]
         if len(set(tags)) != len(tags):
             raise ValueError("Transit outbound tags must be unique.")
+        resolve_pinned_exits(config, outbounds=inputs.outbounds, strict=True)
     return inputs
 
 
@@ -343,6 +355,48 @@ def transit_warp_route_rule(tag: str) -> dict[str, Any]:
     return {"type": "field", "inboundTag": [tag], "balancerTag": "proxy-warp", "ruleTag": TRANSIT_WARP_ROUTE_TAG}
 
 
+def pinned_rule_id(outbound_tag: str) -> str:
+    """Return a stable short hash for one pinned exit outbound tag."""
+    return rule_digest({"outbound": outbound_tag})[:16]
+
+
+def transit_pinned_block_rule(outbound_tag: str, tags: Sequence[str]) -> dict[str, Any]:
+    """Block pinned-exit client traffic when its target exit outbound is unavailable."""
+    return {
+        "type": "field",
+        "inboundTag": list(tags),
+        "outboundTag": "blocked",
+        "ruleTag": f"{TRANSIT_PINNED_BLOCK_PREFIX}{pinned_rule_id(outbound_tag)}",
+    }
+
+
+def transit_pinned_route_rule(outbound_tag: str, tags: Sequence[str]) -> dict[str, Any]:
+    """Route pinned-exit client traffic directly to its target exit outbound."""
+    return {
+        "type": "field",
+        "inboundTag": list(tags),
+        "outboundTag": outbound_tag,
+        "ruleTag": f"{TRANSIT_PINNED_ROUTE_PREFIX}{pinned_rule_id(outbound_tag)}",
+    }
+
+
+def pinned_client_groups(
+    config: Mapping[str, Any], outbounds: Sequence[Mapping[str, Any]], client_tags: Sequence[str],
+) -> list[tuple[str, list[str]]]:
+    """Pair each pinned exit outbound with the matching tags present in client_tags."""
+    if not outbounds or len(outbounds) != len((config.get("transit") or {}).get("outbound_files", ())):
+        resolved = resolve_pinned_exits(config, strict=False)
+    else:
+        resolved = resolve_pinned_exits(config, outbounds=outbounds, strict=False)
+    present = set(client_tags)
+    groups: list[tuple[str, list[str]]] = []
+    for item in resolved:
+        matched = [tag for tag in item.inbound_tags if tag in present]
+        if matched:
+            groups.append((item.outbound_tag, matched))
+    return groups
+
+
 def with_transit_block(template: Mapping[str, Any], tags: Sequence[str]) -> dict[str, Any]:
     """Make the blocking rule the first client match without changing the template in place."""
     guarded = deepcopy(dict(template))
@@ -451,7 +505,10 @@ def build_xray_template(
         if not client_tags or len(set(client_tags)) != len(client_tags) or "api" in client_tags:
             raise ValueError("Transit needs unique client inbound tags distinct from the API tag.")
         warp_tag = (config.get("warp_tag") or default_warp_tag(config)) if has_warp_inbound(config) else None
-        regular_tags = [tag for tag in client_tags if tag != warp_tag]
+        pinned_groups = pinned_client_groups(config, inputs.outbounds, client_tags)
+        pinned_tag_set = {tag for _, group in pinned_groups for tag in group}
+        regular_tags = [tag for tag in client_tags if tag != warp_tag and tag not in pinned_tag_set]
+        regular_outbound_tags = {outbound["tag"] for outbound in inputs.outbounds}
         has_any_exits = bool(inputs.outbounds or inputs.warp_outbounds)
         if has_any_exits:
             _add_transit_outbounds(
@@ -462,14 +519,23 @@ def build_xray_template(
                 system_rules.insert(1, {"type": "field", "inboundTag": regular_tags, "outboundTag": "blocked"})
             else:
                 terminal.append({"type": "field", "inboundTag": regular_tags, "balancerTag": "proxy"})
-        if warp_tag is not None:
-            if block_clients or not inputs.warp_outbounds:
-                system_rules.insert(1, transit_warp_block_rule(warp_tag))
-            else:
-                expanded_rules: list[dict[str, Any]] = []
-                warp_ru_count = 0
-                for rule in role_rules:
-                    if rule.get("enabled") is not False and _route_target(rule) == (None, "proxy") and "inboundTag" not in rule:
+        active_pinned = [
+            (outbound_tag, p_tags)
+            for outbound_tag, p_tags in pinned_groups
+            if not block_clients and outbound_tag in regular_outbound_tags
+        ]
+        active_warp = warp_tag is not None and not block_clients and bool(inputs.warp_outbounds)
+        if active_warp or active_pinned:
+            expanded_rules: list[dict[str, Any]] = []
+            warp_ru_count = 0
+            pinned_ru_counts: dict[str, int] = {}
+            for rule in role_rules:
+                if (
+                    rule.get("enabled") is not False
+                    and _route_target(rule) == (None, "proxy")
+                    and "inboundTag" not in rule
+                ):
+                    if active_warp:
                         suffix = "" if warp_ru_count == 0 else f"-{warp_ru_count}"
                         warp_ru_count += 1
                         expanded_rules.append(
@@ -480,9 +546,32 @@ def build_xray_template(
                                 "ruleTag": f"{TRANSIT_WARP_RU_BLOCKED_TAG}{suffix}",
                             }
                         )
-                    expanded_rules.append(rule)
-                role_rules = expanded_rules
+                    for outbound_tag, p_tags in active_pinned:
+                        count = pinned_ru_counts.get(outbound_tag, 0)
+                        suffix = "" if count == 0 else f"-{count}"
+                        pinned_ru_counts[outbound_tag] = count + 1
+                        copied = deepcopy(rule)
+                        copied.pop("balancerTag", None)
+                        expanded_rules.append(
+                            copied
+                            | {
+                                "inboundTag": list(p_tags),
+                                "outboundTag": outbound_tag,
+                                "ruleTag": f"{TRANSIT_PINNED_RU_BLOCKED_PREFIX}{pinned_rule_id(outbound_tag)}{suffix}",
+                            }
+                        )
+                expanded_rules.append(rule)
+            role_rules = expanded_rules
+        if warp_tag is not None:
+            if block_clients or not inputs.warp_outbounds:
+                system_rules.insert(1, transit_warp_block_rule(warp_tag))
+            else:
                 terminal.append(transit_warp_route_rule(warp_tag))
+        for outbound_tag, p_tags in pinned_groups:
+            if block_clients or outbound_tag not in regular_outbound_tags:
+                system_rules.insert(1, transit_pinned_block_rule(outbound_tag, p_tags))
+            else:
+                terminal.append(transit_pinned_route_rule(outbound_tag, p_tags))
         if not has_any_exits:
             pending_rules = role_rules
             role_rules = []

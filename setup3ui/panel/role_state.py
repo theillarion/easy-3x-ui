@@ -17,6 +17,9 @@ from setup3ui.panel.roles import (
     EXIT_WARP_ROUTE_TAG,
     ROLE_STRATEGIES,
     SYSTEM_RULES,
+    TRANSIT_PINNED_BLOCK_PREFIX,
+    TRANSIT_PINNED_ROUTE_PREFIX,
+    TRANSIT_PINNED_RU_BLOCKED_PREFIX,
     TRANSIT_WARP_BLOCK_TAG,
     TRANSIT_WARP_ROUTE_TAG,
     TRANSIT_WARP_RU_BLOCKED_TAG,
@@ -24,8 +27,11 @@ from setup3ui.panel.roles import (
     _route_target,
     _rule_conditions,
     build_xray_template,
+    pinned_client_groups,
     rule_digest,
     transit_block_rule,
+    transit_pinned_block_rule,
+    transit_pinned_route_rule,
     transit_route_rule,
     transit_warp_block_rule,
     transit_warp_route_rule,
@@ -384,7 +390,9 @@ def plan_role(
         transit_keys = set()
         if role == "transit":
             warp_tag = (config.get("warp_tag") or default_warp_tag(config)) if has_warp_inbound(config) else None
-            regular_tags = [tag for tag in client_tags if tag != warp_tag]
+            pinned_groups = pinned_client_groups(config, inputs.outbounds, client_tags)
+            pinned_tag_set = {tag for _, group in pinned_groups for tag in group}
+            regular_tags = [tag for tag in client_tags if tag != warp_tag and tag not in pinned_tag_set]
             block = transit_block_rule(regular_tags) if regular_tags else None
             active = transit_route_rule(regular_tags) if regular_tags else None
             generated = {
@@ -396,9 +404,15 @@ def plan_role(
                 )
                 if key
             }
+            pinned_prefixes = (
+                TRANSIT_WARP_RU_BLOCKED_TAG,
+                TRANSIT_PINNED_BLOCK_PREFIX,
+                TRANSIT_PINNED_ROUTE_PREFIX,
+                TRANSIT_PINNED_RU_BLOCKED_PREFIX,
+            )
             for key, rule in actual_rules.items():
                 rule_tag = rule.get("ruleTag", "")
-                if isinstance(rule_tag, str) and rule_tag.startswith(TRANSIT_WARP_RU_BLOCKED_TAG):
+                if isinstance(rule_tag, str) and rule_tag.startswith(pinned_prefixes):
                     generated.add(key)
             for key in actual_rules.keys() & generated:
                 previously_managed.add(rule_digest(actual_rules[key]))
@@ -473,10 +487,21 @@ def plan_role(
                 keys.add(_rule_key(
                     transit_warp_route_rule(warp_tag) if inputs.warp_outbounds else transit_warp_block_rule(warp_tag)
                 ))
-                for candidate in desired_template["routing"]["rules"]:
-                    rtag = candidate.get("ruleTag", "")
-                    if isinstance(rtag, str) and rtag.startswith(TRANSIT_WARP_RU_BLOCKED_TAG):
-                        keys.add(_rule_key(candidate))
+            regular_outbound_tags = {outbound["tag"] for outbound in inputs.outbounds}
+            for outbound_tag, p_tags in pinned_groups:
+                rule = (
+                    transit_pinned_route_rule(outbound_tag, p_tags)
+                    if outbound_tag in regular_outbound_tags
+                    else transit_pinned_block_rule(outbound_tag, p_tags)
+                )
+                keys.add(_rule_key(rule))
+            for candidate in desired_template["routing"]["rules"]:
+                rtag = candidate.get("ruleTag", "")
+                if isinstance(rtag, str) and rtag.startswith((
+                    TRANSIT_WARP_RU_BLOCKED_TAG,
+                    TRANSIT_PINNED_RU_BLOCKED_PREFIX,
+                )):
+                    keys.add(_rule_key(candidate))
             order_state[TRANSIT_PHASE] = "active" if (inputs.outbounds or inputs.warp_outbounds) else "blocked"
             after.update({
                 key: value for key, value in _observed_transit_objects(desired_template).items() if key in transit_keys

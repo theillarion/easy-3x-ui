@@ -156,7 +156,7 @@ class RoleTests(TestCase):
         path = self.write_json("first.json", OUTBOUND)
         other = self.write_json("second.json", OUTBOUND)
         with self.assertRaisesRegex(ValueError, "tags must be unique"):
-            load_role_inputs(self.config("transit", transit={"outbound_files": [path, other]}))
+            load_role_inputs(self.config("transit", pinned_exits_enabled=False, transit={"outbound_files": [path, other]}))
 
     def test_exit_replaces_only_owned_rules_and_keeps_direct3(self) -> None:
         old = {"type": "field", "domain": ["domain:old.example.org"], "outboundTag": "blocked"}
@@ -246,7 +246,7 @@ class RoleTests(TestCase):
 
     def test_transit_preview_adds_actual_terminal_rule_and_redacts_outbound(self) -> None:
         tag = "custom-tcp"
-        config = self.transit(reality_tag=tag, direct_xhttp_port=9445)
+        config = self.transit(reality_tag=tag, direct_xhttp_port=9445, pinned_exits_enabled=False)
         inputs = load_role_inputs(config)
         output = render_xray_template(config, inputs)
         self.assertEqual(output["routing"]["domainStrategy"], "IPOnDemand")

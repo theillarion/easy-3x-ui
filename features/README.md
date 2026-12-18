@@ -11,6 +11,8 @@ features/
 │   └── README.md
 ├── prebuilt-caddy-image/
 │   └── README.md
+├── transit-pinned-exits/
+│   └── README.md
 └── transit-reality-target/
     └── README.md
 ```
@@ -19,8 +21,9 @@ features/
 
 - `F-001` · [Готовый образ Caddy](prebuilt-caddy-image/README.md) · В работе
 - `F-002` · [Собственный SNI и локальный TLS target для REALITY на транзите](transit-reality-target/README.md) · Готово
-- `F-003` · [Приоритет IPv4 для исходящего трафика на exit-ноде](exit-ipv4-priority/README.md) · Идея
-- `F-004` · [Маршрут через Cloudflare WARP на exit-ноде](exit-warp-route/README.md) · Идея
+- `F-003` · [Приоритет IPv4 для исходящего трафика на exit-ноде](exit-ipv4-priority/README.md) · Готово
+- `F-004` · [Маршрут через Cloudflare WARP на exit-ноде](exit-warp-route/README.md) · Готово
+- `F-005` · [Выделенные транзитные маршруты к каждой exit-ноде и дефолты FAILBACK](transit-pinned-exits/README.md) · Готово
 
 ## Как добавить идею
 

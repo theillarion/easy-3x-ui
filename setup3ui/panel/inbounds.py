@@ -8,10 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from setup3ui import ASSETS
-from setup3ui.config import has_warp_inbound, reality_sni_names, reality_target_address
+from setup3ui.config import has_caddy_xhttp_l4, has_warp_inbound, reality_sni_names, reality_target_address
 from setup3ui.host.docker import docker
 from setup3ui.host.geo import country_flag
 from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
+from setup3ui.panel.pinned import PinnedExit, resolve_pinned_exits
 
 KEY_COMMAND = 'set -- /app/bin/xray-linux-*; exec "$1" x25519'
 
@@ -19,7 +20,8 @@ KEY_COMMAND = 'set -- /app/bin/xray-linux-*; exec "$1" x25519'
 def default_reality_tag(config: Mapping[str, Any], *, xhttp: bool) -> str:
     """Use the actual listener port and transport."""
     if xhttp:
-        return f"in-{config['direct_xhttp_port']}-xhttp"
+        port = config["direct_xhttp_backend_port"] if has_caddy_xhttp_l4(config) else config["direct_xhttp_port"]
+        return f"in-{port}-xhttp"
     port = config["reality_backend_port" if config["https"] == "caddy" else "reality_port"]
     return f"in-{port}-tcp"
 
@@ -34,11 +36,19 @@ def host_remark(address: str) -> str:
     return address.split(".", 1)[0]
 
 
-def inbound_remark(config: Mapping[str, Any], value: str, flags: dict[str, str]) -> str:
+def inbound_remark(
+    config: Mapping[str, Any], value: str, flags: dict[str, str], *, flag_host: str | None = None,
+) -> str:
     """Resolve the same country once for remarks in this operation."""
     if "#FLAG" not in value:
         return value
-    address = config.get("direct_xhttp_address") or config.get("reality_address") or config.get("domain") or config["panel_domain"]
+    address = (
+        flag_host
+        or config.get("direct_xhttp_address")
+        or config.get("reality_address")
+        or config.get("domain")
+        or config["panel_domain"]
+    )
     if address not in flags:
         flags[address] = country_flag(address, Path(config["install_dir"]))
     return value.replace("#FLAG", flags[address])
@@ -108,6 +118,8 @@ def _reality(
     address: str | None = None,
     remark: str | None = None,
     tag: str | None = None,
+    enable: bool | None = None,
+    listen: str | None = None,
 ) -> dict[str, Any]:
     name = "direct_xhttp" if xhttp else "reality"
     inbound = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
@@ -130,10 +142,17 @@ def _reality(
     use_caddy = config["https"] == "caddy"
     effective_names = list(names) if names is not None else reality_sni_names(config)
     effective_target = target if target is not None else reality_target_address(config)
+    default_xhttp_port = config["direct_xhttp_backend_port"] if has_caddy_xhttp_l4(config) else config["direct_xhttp_port"]
     effective_port = (
         port
         if port is not None
-        else (config["direct_xhttp_port"] if xhttp else config["reality_backend_port" if use_caddy else "reality_port"])
+        else (default_xhttp_port if xhttp else config["reality_backend_port" if use_caddy else "reality_port"])
+    )
+    effective_enable = enable if enable is not None else (bool(config.get("direct_xhttp_enabled", True)) if xhttp else True)
+    effective_listen = (
+        listen
+        if listen is not None
+        else ("127.0.0.1" if (use_caddy and not xhttp) or (xhttp and has_caddy_xhttp_l4(config)) else "")
     )
     stream = inbound["streamSettings"]
     reality = stream["realitySettings"]
@@ -153,13 +172,59 @@ def _reality(
             {"dest": dest, "port": 443, "forceTls": "same", "remark": host_remark(dest)}
         ]
     inbound.update(
+        enable=effective_enable,
         remark=remark if remark is not None else config.get(f"{name}_remark", inbound["remark"]),
         tag=tag if tag is not None else config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)),
-        listen="127.0.0.1" if use_caddy and not xhttp else "",
+        listen=effective_listen,
         port=effective_port,
     )
     _apply_role_sniffing(inbound, config)
     return inbound
+
+
+def _pinned_inbounds(
+    image: str, config: Mapping[str, Any], pinned: PinnedExit,
+) -> list[tuple[dict[str, Any], str | None]]:
+    items: list[tuple[dict[str, Any], str | None]] = []
+    target = f"127.0.0.1:{pinned.local_target_port}"
+    if pinned.tcp_backend_port is not None and pinned.tcp_tag is not None:
+        items.append(
+            (
+                _reality(
+                    image,
+                    config,
+                    xhttp=False,
+                    names=[pinned.domain],
+                    target=target,
+                    port=pinned.tcp_backend_port,
+                    address=config["reality_address"],
+                    remark=pinned.tcp_remark,
+                    tag=pinned.tcp_tag,
+                    enable=pinned.tcp_enabled,
+                    listen="127.0.0.1",
+                ),
+                pinned.exit_address,
+            )
+        )
+    if pinned.xhttp_backend_port is not None and pinned.xhttp_tag is not None:
+        items.append(
+            (
+                _reality(
+                    image,
+                    config,
+                    xhttp=True,
+                    names=[pinned.domain],
+                    target=target,
+                    port=pinned.xhttp_backend_port,
+                    remark=pinned.xhttp_remark,
+                    tag=pinned.xhttp_tag,
+                    enable=pinned.xhttp_enabled,
+                    listen="127.0.0.1",
+                ),
+                pinned.exit_address,
+            )
+        )
+    return items
 
 
 def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
@@ -226,6 +291,17 @@ def configured_inbound_tags(config: Mapping[str, Any], *, verify_sniffing: bool 
         if verify_sniffing:
             template = _template("reality", config, network="tcp", security="reality")
             _require_sniffing(tags[-1], template.get("sniffing"))
+    for pinned in resolve_pinned_exits(config, strict=False):
+        if pinned.tcp_tag is not None:
+            tags.append(pinned.tcp_tag)
+            if verify_sniffing:
+                template = _template("reality", config, network="tcp", security="reality")
+                _require_sniffing(pinned.tcp_tag, template.get("sniffing"))
+        if pinned.xhttp_tag is not None:
+            tags.append(pinned.xhttp_tag)
+            if verify_sniffing:
+                template = _template("direct_xhttp", config, network="xhttp", security="reality")
+                _require_sniffing(pinned.xhttp_tag, template.get("sniffing"))
     for backend in config["cdn"]:
         inbound = _cdn(backend, config)
         tags.append(inbound["tag"])
@@ -234,19 +310,37 @@ def configured_inbound_tags(config: Mapping[str, Any], *, verify_sniffing: bool 
     return tags
 
 
+def disabled_configured_inbound_tags(config: Mapping[str, Any]) -> set[str]:
+    """Return managed inbound tags intentionally configured with enable: false."""
+    disabled: set[str] = set()
+    if config.get("direct_xhttp") and not config.get("direct_xhttp_enabled", True):
+        disabled.add(config.get("direct_xhttp_tag", default_reality_tag(config, xhttp=True)))
+    for pinned in resolve_pinned_exits(config, strict=False):
+        if pinned.tcp_tag is not None and not pinned.tcp_enabled:
+            disabled.add(pinned.tcp_tag)
+        if pinned.xhttp_tag is not None and not pinned.xhttp_enabled:
+            disabled.add(pinned.xhttp_tag)
+    return disabled
+
+
 def verify_transit_inbounds(
-    inbounds: object, tags: Sequence[str], *, require_expected: bool = True,
+    inbounds: object,
+    tags: Sequence[str],
+    *,
+    require_expected: bool = True,
+    allow_disabled: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> list[str]:
-    """Find all enabled local client tags and verify that their sniffing is complete."""
+    """Find all enabled (and explicitly allowed disabled) local client tags and verify sniffing."""
     if not isinstance(inbounds, list):
         raise ValueError("3x-ui did not return its inbounds.")
+    allowed_disabled = set(allow_disabled)
     local = {}
     for entry in inbounds:
         if not isinstance(entry, dict):
             raise ValueError("3x-ui returned an invalid inbound.")
-        if entry.get("enable") is not True or entry.get("nodeId") is not None:
-            continue
         tag = entry.get("tag")
+        if (entry.get("enable") is not True and tag not in allowed_disabled) or entry.get("nodeId") is not None:
+            continue
         if not isinstance(tag, str) or not tag:
             raise ValueError("3x-ui returned an enabled local inbound without a tag.")
         if tag == "api" and entry.get("protocol") in {"tunnel", "dokodemo-door"}:
@@ -325,7 +419,9 @@ def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any
     if stream["network"] == "xhttp" and stream["security"] == "reality":
         if not isinstance(created, dict) or type(created.get("id")) is not int:
             raise ValueError("3x-ui did not return an ID for the direct XHTTP inbound.")
-        change = prepare_host(api, created["id"], config["direct_xhttp_address"], inbound["port"], xhttp=True)
+        change = prepare_host(
+            api, created["id"], config["direct_xhttp_address"], config["direct_xhttp_port"], xhttp=True,
+        )
         if change:
             write_host(api, change)
     print(f"Added inbound {inbound['remark']} on port {inbound['port']}.")
@@ -333,19 +429,21 @@ def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any
 
 def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> None:
     """Create independent inbounds without clients."""
-    inbounds = []
+    inbounds: list[tuple[dict[str, Any], str | None]] = []
     flags: dict[str, str] = {}
     tags = configured_inbound_tags(config)
     if "api" in tags or len(tags) != len(set(tags)):
         raise ValueError("Inbound tags must be unique and cannot use the reserved API tag.")
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
-            inbounds.append(_reality(image, config, xhttp=xhttp))
+            inbounds.append((_reality(image, config, xhttp=xhttp), None))
     if has_warp_inbound(config):
-        inbounds.append(_warp_reality(image, config))
-    inbounds.extend(_cdn(backend, config) for backend in config["cdn"])
-    for inbound in inbounds:
-        inbound["remark"] = inbound_remark(config, inbound["remark"], flags)
+        inbounds.append((_warp_reality(image, config), None))
+    for pinned in resolve_pinned_exits(config, strict=True):
+        inbounds.extend(_pinned_inbounds(image, config, pinned))
+    inbounds.extend((_cdn(backend, config), None) for backend in config["cdn"])
+    for inbound, flag_host in inbounds:
+        inbound["remark"] = inbound_remark(config, inbound["remark"], flags, flag_host=flag_host)
         add_inbound(api, inbound, config)
     if inbounds:
         api.call("panel/api/server/restartXrayService", {})

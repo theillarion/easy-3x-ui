@@ -131,6 +131,21 @@ transit:
 | `warp_remark` / `warp_tag` / `warp_address` | `transit` | Примечание (`🇪🇺 AUTO WARP сервер`), тег и внешний адрес инбаунда. |
 | `subscription_hosts[].warp_inbound_port` / `warp_port` | `panel` | Порт инбаунда (`8445`) и публичный порт в подписке (`443`) для узла с `AUTO WARP`. |
 
+### Выделенные транзитные маршруты к каждой exit-ноде и дефолты FAILBACK
+
+Подробная схема поддоменов, портов и маршрутизации Caddy Layer 4 описана в [Внутренней архитектуре](architecture.md).
+
+| Поле | Роль | Значение |
+| --- | --- | --- |
+| `direct_xhttp_enabled` | Все | Включает ли инбаунд `direct_xhttp` в 3x-ui (`false` по умолчанию на `exit`, `true` на `transit` и `none`). При `false` инбаунд создаётся с готовыми ключами и Xray-маршрутами, но скрыт из подписки до включения. |
+| `pinned_exits_enabled` | `transit` (Caddy) | Создаёт для каждого `exit` из `transit.outbound_files` парные инбаунды `#FLAG TRANSIT` (`:443`) и `#FLAG TRANSIT FAILBACK` (`:8443`) за Caddy Layer 4 по SNI (`true` по умолчанию). |
+| `pinned_exits_failback_enabled` | `transit` | Начальное состояние `enable` для `#FLAG TRANSIT FAILBACK` (`false` по умолчанию). |
+| `direct_xhttp_backend_port` | `transit` (Caddy) | Локальный loopback-порт Xray для `AUTO FAILBACK` за Caddy Layer 4 `:8443` (по умолчанию `8446`). |
+| `pinned_exits[]` | `transit` | Необязательные переопределения для отдельных `exit` по ключу `exit` (тег outbound): `slug`, `domain`, `remark`, `failback_remark`, `tcp_backend_port`, `xhttp_backend_port`, `local_target_port`, `tcp_tag`, `xhttp_tag`, `enabled`, `failback_enabled`. |
+| `subscription_hosts[].xhttp_inbound_port` | `panel` | Локальный порт XHTTP на узле (`8446` на `transit` с F-005), публикуется на внешнем `xhttp_port` (`8443`). По умолчанию равен `xhttp_port`. |
+| `subscription_hosts[].pinned_tcp_inbound_ports` | `panel` | Список локальных TCP-портов выделенных маршрутов (`[8450, ...]`), публикуются с `tcp_port` (`443`). |
+| `subscription_hosts[].pinned_xhttp_inbound_ports` | `panel` | Список локальных XHTTP-портов выделенных маршрутов (`[8451, ...]`), публикуются с `xhttp_port` (`8443`). |
+
 ## Создание клиента командой
 
 Новые клиенты получают `xtls-rprx-vision` по умолчанию. Флаг `--flow xtls-rprx-vision` или `--flow none` меняет Flow клиента, сохраняя его UUID. Без флага существующий клиент сохраняет прежний Flow.
@@ -240,6 +255,7 @@ subscription_hosts:
 | `reality_sni_scan_cidr` | Оба | IPv4 CIDR, например `192.0.2.0/28`. По умолчанию подсеть интерфейса основного маршрута VPS. | Задаёт диапазон для `scanner`. Если у интерфейса только адрес с префиксом `/32`, укажи подсеть явно. |
 | `reality_sni_scan_timeout` | Оба | Положительное целое число секунд. По умолчанию `30`. | Ограничивает время работы `scanner`. По истечении таймаута установщик проверяет имена, которые сканер успел найти. |
 | `direct_xhttp`         | Оба         | `true` или `false`. По умолчанию `false`.                           | Включает прямой VLESS XHTTP REALITY.                                                                                                                             |
+| `direct_xhttp_enabled` | Оба         | `true` или `false`. По умолчанию `false` на `exit`, `true` на остальных. | Состояние `enable` создаваемого инбаунда `direct_xhttp` (при `false` скрыт из подписки, но готов к включению).                                              |
 | `direct_xhttp_port`    | Оба         | Целое число. По умолчанию `8443`.                                   | Внешний порт прямого XHTTP REALITY.                                                                                                                              |
 | `direct_xhttp_path`    | Оба         | `/`, путь с начальным `/` или `generate`. По умолчанию `/`.         | Путь прямого XHTTP. `generate` создаёт путь вида `/media/hls/<случайная часть>/index.m3u8`.                                                                      |
 | `reality_tag` | Оба | По умолчанию `in-<порт прослушивания>-tcp`. | Желаемый тег TCP REALITY. В Caddy учитывается локальный порт Xray. |

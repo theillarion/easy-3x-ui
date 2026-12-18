@@ -16,7 +16,7 @@ from setup3ui import ASSETS
 from setup3ui.deploy.managed import compose
 from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
 from setup3ui.panel.health import database_subscription_enabled, verify_https
-from setup3ui.panel.inbounds import configured_inbound_tags, verify_transit_inbounds
+from setup3ui.panel.inbounds import configured_inbound_tags, disabled_configured_inbound_tags, verify_transit_inbounds
 from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import RolePlan, plan_role, read_role_state, setting_matches, write_role_state
 from setup3ui.panel.roles import (
@@ -132,7 +132,7 @@ def _local_transit_tags(database: Path, config: Mapping[str, Any]) -> list[str]:
             ]
         except sqlite3.Error:
             raise ValueError("Could not read the configured transit inbounds.") from None
-    return verify_transit_inbounds(records, tags)
+    return verify_transit_inbounds(records, tags, allow_disabled=disabled_configured_inbound_tags(config))
 
 
 def _read_all_settings(api: PanelAPI) -> dict[str, Any]:

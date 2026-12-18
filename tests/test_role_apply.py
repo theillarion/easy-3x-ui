@@ -181,7 +181,7 @@ class RoleApplyTest(TestCase):
         outbound_file.write_text(json.dumps(outbound), encoding="utf-8")
         inbound_tag = "fixture-inbound"
         config = self.config(
-            "transit", reality_tag=inbound_tag, direct_xhttp=False,
+            "transit", reality_tag=inbound_tag, direct_xhttp=False, pinned_exits_enabled=False,
             transit={"outbound_files": [str(outbound_file)]},
         )
         self.save_config(config)

@@ -230,7 +230,10 @@ def _install_summary(config: dict[str, Any]) -> None:
         port = ports["TCP REALITY"]
         summary["TCP REALITY"] = f"Port {port}" if config["https"] == "certbot" else f"Backend port {port}"
     if config["direct_xhttp"]:
-        summary["Direct XHTTP REALITY"] = f"Port {config['direct_xhttp_port']} · {config['direct_xhttp_path']}"
+        if "Caddy XHTTP L4" in ports:
+            summary["Caddy XHTTP L4"] = f"Port {ports['Caddy XHTTP L4']} → backend {ports['Direct XHTTP REALITY']}"
+        else:
+            summary["Direct XHTTP REALITY"] = f"Port {config['direct_xhttp_port']} · {config['direct_xhttp_path']}"
     for index, cdn in enumerate(config["cdn"], 1):
         summary[f"CDN {index} ({cdn['provider']})"] = f"{cdn['edge']} → {cdn['origin']}:{cdn['port']}{cdn['path']}"
     if config["reality"] or config["direct_xhttp"]:

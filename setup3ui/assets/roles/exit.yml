@@ -4,6 +4,7 @@ subscription_port: 2096
 reality: true
 reality_backend_port: 8444
 direct_xhttp: true
+direct_xhttp_enabled: false
 direct_xhttp_port: 8443
 reality_remark: '#FLAG DIRECT сервер'
 direct_xhttp_remark: '#FLAG DIRECT FAILBACK сервер'

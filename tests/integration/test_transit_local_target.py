@@ -295,6 +295,7 @@ class TransitLocalTargetIntegrationTests(TestCase):
                 "nftguard": {"enabled": False},
                 "admin_username": "fixture",
                 "admin_password": "fixture-password",
+                "pinned_exits_enabled": False,
                 "transit": {"outbound_files": [str(outbound_path)]},
             })
 
@@ -464,6 +465,7 @@ class TransitLocalTargetIntegrationTests(TestCase):
                 "reality_sni_mode": "external",
                 "reality_sni": ["ext.example.net"],
                 "reality_target": f"ext.example.net:{ext_port}",
+                "pinned_exits_enabled": False,
                 "transit": {"outbound_files": [str(outbound_path)]},
             })
             saved_current = read_config(transit_dir / "config.yml", False, installed=True)
