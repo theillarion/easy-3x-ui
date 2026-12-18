@@ -231,3 +231,50 @@ class PanelAutoHostsTests(TestCase):
         prep.assert_called_once_with(api, [node_opt])
         apply_fn.assert_called_once()
         wh.assert_called_once()
+
+    def test_discover_respects_selected_inbounds_and_replace_passes_updated_node(self) -> None:
+        tok = self._tok("sel.token")
+        node_opt = {
+            "name": "RU1",
+            "url": "https://master.ru1.example.org:443/p/",
+            "token_file": str(tok),
+            "inbounds": ["in-8444-tcp"],
+            "allow_private_address": False,
+        }
+        remote = [
+            {"id": 1, "port": 8444, "tag": "in-8444-tcp", "protocol": "vless", "streamSettings": {"network": "tcp", "security": "reality"}},
+            {"id": 2, "port": 8443, "tag": "in-8443-xhttp", "protocol": "vless", "streamSettings": {"network": "xhttp", "security": "reality"}},
+        ]
+        endpoints = managed_inbounds.discover_node_host_endpoints(node_opt, remote_inbounds=remote)
+        self.assertEqual(endpoints, [("tcp", 8444, "ru1.example.org", 443, None)])
+
+        # panel_host_changes skips discovered inbound missing on central panel
+        api = MagicMock()
+        api.call.side_effect = lambda ep, *_a, **_kw: (
+            [{"id": 3, "name": "RU1", "transitive": False}]
+            if ep == "panel/api/nodes/list"
+            else [{"id": 10, "nodeId": 3, "port": 8444, "protocol": "vless", "tag": "n3-in-8444-tcp", "streamSettings": '{"network":"tcp","security":"reality"}'}]
+            if ep == "panel/api/inbounds/list"
+            else []
+        )
+        with patch("setup3ui.panel.nodes._remote_call", return_value=remote):
+            changes = managed_inbounds.panel_host_changes(api, {"role": "panel", "panel_nodes": [node_opt | {"inbounds": ["all"]}]})
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0][1]["inboundIds"], [10])
+
+        # replace_panel_node passes updated panel_nodes entry to apply_node_replace
+        old_opt = dict(node_opt, url="https://old.example.org:443/p/")
+        new_opt = dict(node_opt, url="https://new.example.org:443/p/")
+        (self.root / "config.yml").write_text("role: panel\n", encoding="utf-8")
+        rep = MagicMock(name="RU1", in_place=True)
+        rep.name = "RU1"
+        with (
+            patch.object(lifecycle, "prepare_node_replace", return_value=rep),
+            patch.object(lifecycle, "apply_node_replace") as apply_rep,
+            patch.object(lifecycle, "backup_installation", return_value=self.root / "backup"),
+        ):
+            lifecycle.replace_panel_node(
+                self.root, {"role": "panel", "panel_nodes": [old_opt]}, api, new_opt, interactive=False, confirmed=True,
+            )
+        passed_cfg = apply_rep.call_args.kwargs["config"]
+        self.assertEqual(passed_cfg["panel_nodes"][0]["url"], "https://new.example.org:443/p/")

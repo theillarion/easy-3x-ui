@@ -450,8 +450,17 @@ def replace_panel_node(
             print("Node replacement cancelled.")
             return
 
+    updated_nodes = list(config.get("panel_nodes") or ())
+    idx = next(
+        (i for i, item in enumerate(updated_nodes) if str(item.get("name", "")).casefold() == replacement.name.casefold()),
+        None,
+    )
+    if idx is not None:
+        updated_nodes[idx] = dict(option)
+    updated_config = dict(config) | {"panel_nodes": updated_nodes}
+
     def run_action(mark_write: Callable[[], None]) -> None:
-        apply_node_replace(api, replacement, before_write=mark_write, config=config)
+        apply_node_replace(api, replacement, before_write=mark_write, config=updated_config)
         _sync_panel_nodes_config(directory, config, replacement.name, option, before_write=mark_write)
 
     backup = _run_with_panel_rollback(directory, config, run_action)

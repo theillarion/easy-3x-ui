@@ -555,7 +555,7 @@ def apply_node_replace(
         update = NodeUpdate(replacement.new_guid, replacement.desired, None)
         update.write(api, before_write=before_write)
         update.wait(api)
-    if config and config.get("subscription_hosts"):
+    if config and (config.get("subscription_hosts") or config.get("panel_nodes")):
         from setup3ui.panel.inbounds import write_host
         from setup3ui.panel.managed_inbounds import panel_host_changes
 

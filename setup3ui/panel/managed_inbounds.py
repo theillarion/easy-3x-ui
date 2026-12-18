@@ -108,6 +108,12 @@ def discover_node_host_endpoints(
     address = address_override or _public_address_from_inbounds(remote_inbounds, node_option["url"])
     if not address:
         return []
+    selected = node_option.get("inbounds")
+    selected_tags = (
+        set(selected)
+        if isinstance(selected, Sequence) and not isinstance(selected, (str, bytes)) and list(selected) != ["all"]
+        else None
+    )
 
     endpoints: list[tuple[str, int, str, int, str | None]] = []
     seen: set[tuple[str, int]] = set()
@@ -117,6 +123,8 @@ def discover_node_host_endpoints(
         port = item.get("port")
         tag = item.get("tag")
         if type(port) is not int or not 1 <= port <= 65535 or not isinstance(tag, str):
+            continue
+        if selected_tags is not None and tag not in selected_tags:
             continue
         stream = _decode_stream(item.get("streamSettings"))
         if stream.get("security") != "reality":
@@ -213,6 +221,10 @@ def panel_host_changes(
                 )
                 for transport, inbound_port, address, public_port, label in discovered:
                     if (transport, inbound_port) not in seen_ports:
+                        try:
+                            listener(inbounds, inbound_port, transport, "reality", node=node_id)
+                        except ValueError:
+                            continue
                         endpoints.append((transport, inbound_port, address, public_port, label))
                         seen_ports.add((transport, inbound_port))
         for transport, inbound_port, address, public_port, label in endpoints:
