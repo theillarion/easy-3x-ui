@@ -249,3 +249,11 @@ class InboundTemplateTests(TestCase):
                 self.assertRaisesRegex(ValueError, error),
             ):
                 validate_config(self.config | {"inbound_templates": templates})
+
+    def test_builtin_xhttp_templates_omit_default_placement_keys(self) -> None:
+        for name in ("direct-xhttp.json", "selectel.json", "yandex.json"):
+            data = json.loads((ASSETS / "templates" / name).read_text(encoding="utf-8"))
+            xhttp = data["streamSettings"]["xhttpSettings"]
+            with self.subTest(template=name):
+                for key in ("sessionIDPlacement", "sessionPlacement", "seqPlacement"):
+                    self.assertNotIn(key, xhttp)

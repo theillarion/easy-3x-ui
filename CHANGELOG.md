@@ -25,6 +25,7 @@
 
 - Для роли `exit` выход `direct` (`freedom`) использует `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` при dual-stack `dns.json`, а управляемые инбаунды роли `exit` получают `sniffing.routeOnly: false` при установке и повторном применении (`F-003`).
 - Явные дефолты состояния `FAILBACK`-инбаундов: `DIRECT FAILBACK` (`roles/exit.yml`: `direct_xhttp_enabled: false`) и `#FLAG TRANSIT FAILBACK` (`roles/transit.yml`: `pinned_exits_failback_enabled: false`) создаются в 3x-ui с готовыми ключами и Xray-маршрутами, но выключены по умолчанию (`F-005`).
+- Из шаблонов CDN-XHTTP (`selectel.json`, `yandex.json`) удалены избыточные дефолтные ключи `sessionIDPlacement: "path"` и `seqPlacement: "path"` для лучшей совместимости со старыми клиентами Xray (`I-001`, `ADR-0004`).
 
 ## [0.5.0] - 2026-12-18
 

@@ -33,8 +33,6 @@
     "xhttpSettings": {
       "path": "/media/hls/9636f214/index.m3u8",
       "mode": "packet-up",
-      "sessionIDPlacement": "path",
-      "seqPlacement": "path",
       "uplinkDataPlacement": "body",
       "uplinkHTTPMethod": "DELETE",
       "xPaddingBytes": "80-240",

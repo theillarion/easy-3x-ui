@@ -7,7 +7,8 @@ docs/adr/
 ├── README.md
 ├── 0001-exit-direct-ipv4-priority.md
 ├── 0002-exit-warp-transit-route.md
-└── 0003-transit-pinned-exits-and-failback-defaults.md
+├── 0003-transit-pinned-exits-and-failback-defaults.md
+└── 0004-cdn-xhttp-omit-default-placements.md
 ```
 
 ## Список решений
@@ -15,6 +16,7 @@ docs/adr/
 - `ADR-0001` · [Приоритет IPv4 (`ForceIPv4v6`) и `routeOnly: false` на роли `exit`](0001-exit-direct-ipv4-priority.md) · Принято (`F-003`)
 - `ADR-0002` · [Схема маршрута WARP (`AUTO WARP` на `transit` + второй служебный клиент на `exit`)](0002-exit-warp-transit-route.md) · Принято (`F-004`)
 - `ADR-0003` · [Выделенные транзитные маршруты к каждой `exit`-ноде и дефолты `FAILBACK`](0003-transit-pinned-exits-and-failback-defaults.md) · Принято (`F-005`)
+- `ADR-0004` · [Не задавать дефолтные `sessionIDPlacement` и `seqPlacement` в шаблонах CDN-XHTTP](0004-cdn-xhttp-omit-default-placements.md) · Принято (`I-001`)
 
 ## Как добавить решение
 

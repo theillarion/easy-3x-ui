@@ -12,7 +12,7 @@
 | `setup3ui/diagnostics/` | Команда `test` и загрузка Xray для проверок. |
 | `setup3ui/assets/` | Docker Compose, Dockerfile Caddy, Xray-шаблоны и файлы сайта. |
 | `tests/` | Автоматические проверки. |
-| `docs/`, `features/` | Документация и идеи будущих фич. |
+| `docs/`, `features/`, `issues/` | Документация, идеи будущих фич и реестр проблем. |
 
 Запусти тесты командой `python3 -m unittest discover -s tests`.
 
