@@ -19,6 +19,7 @@
 ### Добавлено
 
 - CLI-команды `setup-3x-ui exit add | list | remove` для роли `transit` и импорт `exit`-нод по URL панели (через `Node API token` или логин/пароль/2FA) в мастере первичной установки, с сохранением портов `8450+` оставшихся `exit`-нод при удалении и выводом списка `exit` в `setup-3x-ui status` (`F-007`).
+- Автоматическая настройка `Hosts` для штатных инбаундов на центральной панели (`role: panel`) через `node-sync` API в `node add`, `install --config` и новой команде `setup-3x-ui node sync [--name <node>]`, с сохранением узла в `panel_nodes` при `node add` и приоритетом явных переопределений `subscription_hosts` (`F-008`).
 
 ### Исправлено
 

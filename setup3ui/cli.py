@@ -575,10 +575,15 @@ def _client_command(argv: list[str], prog: str) -> None:
 
 
 def _node_command(argv: list[str], prog: str) -> None:
-    from setup3ui.deploy.lifecycle import remove_panel_node, replace_panel_node
+    from setup3ui.deploy.lifecycle import (
+        add_panel_node,
+        remove_panel_node,
+        replace_panel_node,
+        sync_panel_nodes,
+    )
     from setup3ui.deploy.managed import managed_directory, operation_lock
     from setup3ui.deploy.reconfigure import _login
-    from setup3ui.panel.nodes import apply_nodes, node_options, prepare_nodes, validate_node_name
+    from setup3ui.panel.nodes import node_options, validate_node_name
 
     parser = argparse.ArgumentParser(prog=f"{prog} node", description="Manage direct 3x-ui nodes.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -609,10 +614,19 @@ def _node_command(argv: list[str], prog: str) -> None:
     remove.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
     remove.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
 
+    sync_cmd = commands.add_parser("sync", help="Synchronize registered nodes and reconcile their subscription Hosts.")
+    sync_cmd.add_argument("--name", help="Optional node name to sync (defaults to all panel_nodes).")
+    sync_cmd.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    sync_cmd.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
+    sync_cmd.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "remove":
             node_name = validate_node_name(args.name, "node")
+            options = None
+        elif args.command == "sync":
+            node_name = validate_node_name(args.name, "node") if args.name else None
             options = None
         else:
             options = node_options({
@@ -632,8 +646,11 @@ def _node_command(argv: list[str], prog: str) -> None:
             api = _login(directory, config, auth, interactive=not args.non_interactive)
             if args.command == "add":
                 assert options is not None
-                apply_nodes(api, prepare_nodes(api, [options]))
+                add_panel_node(directory, config, api, options)
+            elif args.command == "sync":
+                sync_panel_nodes(directory, config, api, name=node_name)
             elif args.command == "remove":
+                assert node_name is not None
                 remove_panel_node(
                     directory, config, api, node_name, interactive=can_prompt, confirmed=args.yes,
                 )

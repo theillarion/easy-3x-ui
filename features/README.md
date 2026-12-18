@@ -32,7 +32,7 @@ features/
 - `F-005` · [Выделенные транзитные маршруты к каждой exit-ноде и дефолты FAILBACK](transit-pinned-exits/README.md) · Готово
 - `F-006` · [Автогенерация логина и пароля панели при пустом вводе](auto-panel-credentials/README.md) · Идея
 - `F-007` · [Подключение exit-ноды на transit одной CLI-командой по URL панели](transit-cli-add-exit/README.md) · Готово
-- `F-008` · [Автоматическая настройка subscription_hosts на центральной панели через API node-sync](panel-auto-subscription-hosts/README.md) · Идея
+- `F-008` · [Автоматическая настройка subscription_hosts на центральной панели через API node-sync](panel-auto-subscription-hosts/README.md) · Готово
 
 ## Как добавить идею
 

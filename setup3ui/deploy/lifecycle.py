@@ -348,14 +348,14 @@ def _sync_panel_nodes_config(
 ) -> bool:
     import yaml
 
-    nodes = config.get("panel_nodes")
-    if not isinstance(nodes, list):
-        return False
+    nodes = list(config.get("panel_nodes") or ())
     index = next((i for i, item in enumerate(nodes) if str(item.get("name", "")).casefold() == name.casefold()), None)
-    if index is None:
-        return False
     if replacement is None:
+        if index is None:
+            return False
         updated = [*nodes[:index], *nodes[index + 1:]]
+    elif index is None:
+        updated = [*nodes, dict(replacement)]
     else:
         updated = [*nodes[:index], dict(replacement), *nodes[index + 1:]]
     if updated == nodes:
@@ -453,6 +453,77 @@ def replace_panel_node(
     def run_action(mark_write: Callable[[], None]) -> None:
         apply_node_replace(api, replacement, before_write=mark_write, config=config)
         _sync_panel_nodes_config(directory, config, replacement.name, option, before_write=mark_write)
+
+    backup = _run_with_panel_rollback(directory, config, run_action)
+    if backup:
+        print(f"Backup: {backup}")
+
+
+def add_panel_node(
+    directory: Path,
+    config: Mapping[str, Any],
+    api: PanelAPI,
+    option: Mapping[str, Any],
+) -> None:
+    """Register one node, persist it to panel_nodes, and reconcile its Hosts."""
+    from setup3ui.panel.inbounds import write_host
+    from setup3ui.panel.managed_inbounds import panel_host_changes
+    from setup3ui.panel.nodes import apply_nodes, prepare_nodes
+
+    if config.get("role") != "panel":
+        raise ValueError("Manage nodes on the installation with role: panel.")
+    updates = prepare_nodes(api, [option])
+    name = str(option["name"])
+
+    def run_action(mark_write: Callable[[], None]) -> None:
+        apply_nodes(api, updates, before_write=mark_write)
+        _sync_panel_nodes_config(directory, config, name, option, before_write=mark_write)
+        updated_nodes = [
+            *(item for item in config.get("panel_nodes") or () if str(item.get("name", "")).casefold() != name.casefold()),
+            dict(option),
+        ]
+        updated_cfg = dict(config) | {"panel_nodes": updated_nodes}
+        for change in panel_host_changes(api, updated_cfg, node_name=name):
+            mark_write()
+            write_host(api, change)
+
+    backup = _run_with_panel_rollback(directory, config, run_action)
+    if backup:
+        print(f"Backup: {backup}")
+
+
+def sync_panel_nodes(
+    directory: Path,
+    config: Mapping[str, Any],
+    api: PanelAPI,
+    *,
+    name: str | None = None,
+) -> None:
+    """Synchronize registered nodes and reconcile their managed Hosts on the central panel."""
+    from setup3ui.panel.inbounds import write_host
+    from setup3ui.panel.managed_inbounds import panel_host_changes
+    from setup3ui.panel.nodes import apply_nodes, prepare_nodes
+
+    if config.get("role") != "panel":
+        raise ValueError("Manage nodes on the installation with role: panel.")
+    nodes = list(config.get("panel_nodes") or ())
+    if name is not None:
+        targets = [item for item in nodes if str(item.get("name", "")).casefold() == name.casefold()]
+        if not targets:
+            raise ValueError(f"Node {name!r} is not listed in panel_nodes.")
+    else:
+        targets = nodes
+    if not targets:
+        print("No panel_nodes configured.")
+        return
+    updates = prepare_nodes(api, targets)
+
+    def run_action(mark_write: Callable[[], None]) -> None:
+        apply_nodes(api, updates, before_write=mark_write)
+        for target in targets:
+            for change in panel_host_changes(api, config, node_name=target["name"]):
+                mark_write()
+                write_host(api, change)
 
     backup = _run_with_panel_rollback(directory, config, run_action)
     if backup:

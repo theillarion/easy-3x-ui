@@ -1,0 +1,187 @@
+"""Tests for F-008: automatic subscription_hosts via node-sync API and node sync CLI."""
+
+import json
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+import yaml
+
+from setup3ui import cli
+from setup3ui.deploy import lifecycle
+from setup3ui.panel import managed_inbounds
+
+
+class PanelAutoHostsTests(TestCase):
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _tok(self, name: str = "ru1.token") -> Path:
+        p = self.root / name
+        p.write_text("node-sync-token-123\n", encoding="utf-8")
+        p.chmod(0o600)
+        return p
+
+    def test_discover_node_host_endpoints_skips_manual_inbounds(self) -> None:
+        tok = self._tok()
+        node_opt = {
+            "name": "RU1",
+            "url": "https://master.ru1.example.org:443/p/",
+            "token_file": str(tok),
+            "inbounds": ["all"],
+            "allow_private_address": False,
+        }
+        remote = [
+            {
+                "id": 1, "port": 8444, "tag": "in-8444-tcp", "protocol": "vless",
+                "streamSettings": json.dumps({
+                    "network": "tcp", "security": "reality",
+                    "externalProxy": [{"dest": "ru1.example.org", "port": 443}],
+                }),
+            },
+            {
+                "id": 2, "port": 8446, "tag": "in-8443-xhttp", "protocol": "vless",
+                "streamSettings": json.dumps({"network": "xhttp", "security": "reality"}),
+            },
+            {
+                "id": 3, "port": 8445, "tag": "in-8445-tcp-warp", "protocol": "vless",
+                "streamSettings": json.dumps({"network": "tcp", "security": "reality"}),
+            },
+            {
+                "id": 4, "port": 8454, "tag": "in-8454-tcp-en3", "protocol": "vless",
+                "streamSettings": json.dumps({"network": "tcp", "security": "reality"}),
+            },
+            {
+                "id": 5, "port": 8455, "tag": "in-8455-xhttp-en3", "protocol": "vless",
+                "streamSettings": json.dumps({"network": "xhttp", "security": "reality"}),
+            },
+            {
+                "id": 9, "port": 9000, "tag": "in-9000-manual-custom", "protocol": "vless",
+                "streamSettings": json.dumps({"network": "tcp", "security": "reality"}),
+            },
+        ]
+        endpoints = managed_inbounds.discover_node_host_endpoints(node_opt, remote_inbounds=remote)
+        self.assertEqual(
+            endpoints,
+            [
+                ("tcp", 8444, "ru1.example.org", 443, None),
+                ("xhttp", 8446, "ru1.example.org", 8443, None),
+                ("tcp", 8445, "ru1.example.org", 443, None),
+                ("tcp", 8454, "ru1.example.org", 443, "ru1→en3"),
+                ("xhttp", 8455, "ru1.example.org", 8443, "ru1→en3"),
+            ],
+        )
+
+    def test_panel_host_changes_auto_discovers_and_merges_explicit_overrides(self) -> None:
+        tok = self._tok()
+        node_opt = {
+            "name": "RU1",
+            "url": "https://master.ru1.example.org:443/p/",
+            "token_file": str(tok),
+            "inbounds": ["all"],
+            "allow_private_address": False,
+        }
+        remote = [
+            {"id": 1, "port": 8444, "tag": "in-8444-tcp", "protocol": "vless", "streamSettings": '{"network":"tcp","security":"reality","externalProxy":[{"dest":"ru1.example.org","port":443}]}'},
+            {"id": 2, "port": 8454, "tag": "in-8454-tcp-en3", "protocol": "vless", "streamSettings": '{"network":"tcp","security":"reality"}'},
+        ]
+        api = MagicMock()
+        api.call.side_effect = lambda endpoint, *_a, **_kw: (
+            [{"id": 3, "name": "RU1", "transitive": False}]
+            if endpoint == "panel/api/nodes/list"
+            else [
+                {"id": 10, "nodeId": 3, "port": 8444, "protocol": "vless", "tag": "n3-in-8444-tcp", "streamSettings": '{"network":"tcp","security":"reality"}'},
+                {"id": 11, "nodeId": 3, "port": 8454, "protocol": "vless", "tag": "n3-in-8454-tcp", "streamSettings": '{"network":"tcp","security":"reality"}'},
+            ]
+            if endpoint == "panel/api/inbounds/list"
+            else []
+        )
+        cfg_auto = {"role": "panel", "panel_nodes": [node_opt]}
+        with patch("setup3ui.panel.nodes._remote_call", return_value=remote):
+            changes = managed_inbounds.panel_host_changes(api, cfg_auto)
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(changes[1][1]["inboundIds"], [11])
+        self.assertEqual(changes[1][1]["remark"], "ru1→en3")
+
+        # Explicit subscription_hosts override keeps custom tcp_port=1443 and address, while auto-adding port 8454
+        cfg_hybrid = cfg_auto | {
+            "subscription_hosts": [{
+                "node": "RU1",
+                "address": "custom.example.org",
+                "tcp_port": 1443,
+                "tcp_inbound_port": 8444,
+                "xhttp_port": 8443,
+                "xhttp_inbound_port": 8444,
+            }],
+        }
+        # Give xhttp inbound too for explicit xhttp_inbound_port or keep tcp only by matching existing 8444
+        cfg_hybrid["subscription_hosts"][0]["xhttp_inbound_port"] = 8446
+        api.call.side_effect = lambda endpoint, *_a, **_kw: (
+            [{"id": 3, "name": "RU1", "transitive": False}]
+            if endpoint == "panel/api/nodes/list"
+            else [
+                {"id": 10, "nodeId": 3, "port": 8444, "protocol": "vless", "tag": "n3-in-8444-tcp", "streamSettings": '{"network":"tcp","security":"reality"}'},
+                {"id": 12, "nodeId": 3, "port": 8446, "protocol": "vless", "tag": "n3-in-8446-xhttp", "streamSettings": '{"network":"xhttp","security":"reality"}'},
+                {"id": 11, "nodeId": 3, "port": 8454, "protocol": "vless", "tag": "n3-in-8454-tcp", "streamSettings": '{"network":"tcp","security":"reality"}'},
+            ]
+            if endpoint == "panel/api/inbounds/list"
+            else []
+        )
+        with patch("setup3ui.panel.nodes._remote_call", return_value=remote):
+            hybrid_changes = managed_inbounds.panel_host_changes(api, cfg_hybrid)
+        ports_by_id = {body["inboundIds"][0]: (body["hosts"][0], body["port"], body["remark"]) for _, body in hybrid_changes}
+        self.assertEqual(ports_by_id[10], ("custom.example.org", 1443, "custom"))
+        self.assertEqual(ports_by_id[11], ("custom.example.org", 1443, "custom→en3"))
+
+    def test_add_panel_node_and_sync_panel_nodes_and_cli(self) -> None:
+        tok = self._tok()
+        node_opt = {
+            "name": "RU1",
+            "url": "https://master.ru1.example.org:443/p/",
+            "token_file": str(tok),
+            "inbounds": ["all"],
+            "allow_private_address": False,
+        }
+        (self.root / "config.yml").write_text("role: panel\n", encoding="utf-8")
+        cfg = {"role": "panel", "panel_nodes": []}
+        api = MagicMock()
+        with (
+            patch("setup3ui.panel.nodes.prepare_nodes", return_value=["upd"]) as prep,
+            patch("setup3ui.panel.nodes.apply_nodes") as apply_fn,
+            patch("setup3ui.panel.managed_inbounds.panel_host_changes", return_value=[("panel/api/hosts/add", {"inboundIds": [10]})]),
+            patch("setup3ui.panel.inbounds.write_host") as write_host,
+            patch.object(lifecycle, "backup_installation", return_value=self.root / "backup"),
+        ):
+            lifecycle.add_panel_node(self.root, cfg, api, node_opt)
+        prep.assert_called_once_with(api, [node_opt])
+        apply_fn.assert_called_once()
+        write_host.assert_called_once()
+        saved = yaml.safe_load((self.root / "config.yml").read_text(encoding="utf-8"))
+        self.assertEqual(saved["panel_nodes"][0]["name"], "RU1")
+
+        cfg_with_node = {"role": "panel", "panel_nodes": [node_opt]}
+        with (
+            patch("setup3ui.panel.nodes.prepare_nodes", return_value=["upd"]) as prep2,
+            patch("setup3ui.panel.nodes.apply_nodes") as apply2,
+            patch("setup3ui.panel.managed_inbounds.panel_host_changes", return_value=[]),
+            patch.object(lifecycle, "backup_installation", return_value=self.root / "backup"),
+        ):
+            lifecycle.sync_panel_nodes(self.root, cfg_with_node, api, name="RU1")
+        prep2.assert_called_once_with(api, [node_opt])
+        apply2.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "not listed in panel_nodes"):
+            lifecycle.sync_panel_nodes(self.root, cfg_with_node, api, name="UNKNOWN")
+
+        with (
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=self.root),
+            patch.object(cli, "read_config", return_value=cfg_with_node),
+            patch("setup3ui.deploy.reconfigure._login", return_value=api),
+            patch("setup3ui.deploy.lifecycle.sync_panel_nodes") as sync_cli,
+        ):
+            cli.main(["node", "sync", "--name", "RU1", "--install-dir", str(self.root), "--non-interactive"])
+            sync_cli.assert_called_once_with(self.root, cfg_with_node, api, name="RU1")

@@ -708,6 +708,9 @@ def apply_config(
             assert api is not None
             apply_nodes(api, node_updates, before_write=mark_database_write)
             host_changes.extend(panel_host_changes(api, desired))
+        elif role == "panel" and desired.get("panel_nodes"):
+            assert api is not None
+            host_changes.extend(panel_host_changes(api, desired))
         if host_changes:
             assert api is not None
             for host in host_changes:

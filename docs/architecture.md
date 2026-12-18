@@ -210,9 +210,10 @@ flowchart TD
 
 ## Синхронизация с центральной панелью (`panel`)
 
-Центральная панель (`role: panel`) подключает `transit` и `exit` через `panel_nodes` и публикует публичные порты через `subscription_hosts`:
+Центральная панель (`role: panel`) подключает `transit` и `exit` через `panel_nodes` (`node add` / `install --config`) и автоматически определяет публичные `Hosts` через `node-sync` API узлов (`F-008`), а при необходимости допускает явные переопределения в `subscription_hosts`:
 - `panel_nodes` с `inbounds: ["all"]` автоматически подтягивает все локальные инбаунды с `transit` и `exit`, сохраняя флаги `enable` и `excludeFromSub` (скрытые/выключенные `DIRECT` и `FAILBACK` не попадают в клиентские подписки).
-- `subscription_hosts` на `master` для `transit` с F-005 задаёт:
+- Команда `setup-3x-ui node sync [--name <node>]` синхронизирует инбаунды и обновляет `Hosts` всех (или выбранного) узлов из `panel_nodes`, не затрагивая ручные инбаунды и привязки клиентов.
+- `subscription_hosts` (при ручном переопределении портов/адреса) или автообнаружение на `master` для `transit` с F-005 задаёт:
   - `tcp_inbound_port: 8444`, `tcp_port: 443`;
   - `xhttp_inbound_port: 8446`, `xhttp_port: 8443`;
   - `warp_inbound_port: 8445`, `warp_port: 443` (если включён WARP);

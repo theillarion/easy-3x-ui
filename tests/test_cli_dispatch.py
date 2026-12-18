@@ -508,8 +508,7 @@ class CliDispatchTests(TestCase):
             patch.object(cli, "read_config", return_value=panel_cfg),
             patch("setup3ui.deploy.reconfigure._login") as login_fn,
             patch("setup3ui.panel.clients.prepare_client") as client_fn,
-            patch("setup3ui.panel.nodes.prepare_nodes", return_value=[]),
-            patch("setup3ui.panel.nodes.apply_nodes"),
+            patch("setup3ui.deploy.lifecycle.add_panel_node"),
         ):
             cli.main(["client", "add", "--name", "u1", "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg)])
             self.assertTrue(login_fn.call_args.kwargs["interactive"])
