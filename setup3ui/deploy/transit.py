@@ -57,6 +57,7 @@ def prepare_transit(
     expected_tags: Sequence[str] | None = None,
     adding_clients: bool = False,
     extra_allow_disabled: Sequence[str] | set[str] | frozenset[str] = (),
+    exclude_tags: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> TransitUpdate:
     """Validate both transit phases before the initial panel write."""
     tags = list(expected_tags) if expected_tags is not None else configured_inbound_tags(config, verify_sniffing=fresh)
@@ -65,6 +66,7 @@ def prepare_transit(
         api.call(INBOUNDS, sensitive=True), tags,
         require_expected=not (fresh or adding_clients),
         allow_disabled=allow_disabled | frozenset(extra_allow_disabled),
+        exclude_tags=exclude_tags,
     )
     if not (inputs.outbounds or inputs.warp_outbounds) and not config["transit"]["allow_pending_exits"]:
         raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")

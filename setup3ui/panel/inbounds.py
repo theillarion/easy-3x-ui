@@ -346,16 +346,20 @@ def verify_transit_inbounds(
     *,
     require_expected: bool = True,
     allow_disabled: Sequence[str] | set[str] | frozenset[str] = (),
+    exclude_tags: Sequence[str] | set[str] | frozenset[str] = (),
 ) -> list[str]:
     """Find all enabled (and explicitly allowed disabled) local client tags and verify sniffing."""
     if not isinstance(inbounds, list):
         raise ValueError("3x-ui did not return its inbounds.")
     allowed_disabled = set(allow_disabled)
+    excluded = set(exclude_tags)
     local = {}
     for entry in inbounds:
         if not isinstance(entry, dict):
             raise ValueError("3x-ui returned an invalid inbound.")
         tag = entry.get("tag")
+        if isinstance(tag, str) and tag in excluded:
+            continue
         if (entry.get("enable") is not True and tag not in allowed_disabled) or entry.get("nodeId") is not None:
             continue
         if not isinstance(tag, str) or not tag:
@@ -366,10 +370,11 @@ def verify_transit_inbounds(
             raise ValueError(f"Transit client inbound {tag!r} has a reserved or duplicate tag.")
         _require_sniffing(tag, entry.get("sniffing"))
         local[tag] = entry
-    for tag in tags:
+    expected = [tag for tag in tags if tag not in excluded]
+    for tag in expected:
         if tag == "api" or (require_expected and tag not in local):
             raise ValueError(f"Transit client inbound {tag!r} is missing, disabled or remote.")
-    return list(dict.fromkeys([*tags, *sorted(local)]))
+    return list(dict.fromkeys([*expected, *sorted(local)]))
 
 
 def _hosts(api: PanelAPI, inbound_id: int) -> list[dict[str, Any]]:

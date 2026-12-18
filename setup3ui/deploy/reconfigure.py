@@ -276,6 +276,7 @@ def apply_config(
     aliases: dict[str, str] = {}
     observed_tags: list[str] = []
     deleted_inbound_ids: list[int] = []
+    deleted_inbound_tags: set[str] = set()
     api = None
     local_inbounds = current["reality"] or current["direct_xhttp"] or previous_cdns or has_warp_inbound(current) or bool(current_pinned)
     flags: dict[str, str] = {}
@@ -423,6 +424,7 @@ def apply_config(
 
         if allow_remove_pinned:
             for item in removed_pinned:
+                deleted_inbound_tags.update(item.inbound_tags)
                 for port_value, net_name in (
                     (item.tcp_backend_port, "tcp"),
                     (item.xhttp_backend_port, "xhttp"),
@@ -430,12 +432,19 @@ def apply_config(
                     if port_value is None:
                         continue
                     try:
-                        deleted_inbound_ids.append(listener(inbounds, port_value, net_name, "reality")["id"])
+                        entry = listener(inbounds, port_value, net_name, "reality")
+                        deleted_inbound_ids.append(entry["id"])
+                        if isinstance(entry.get("tag"), str) and entry["tag"]:
+                            deleted_inbound_tags.add(entry["tag"])
                     except ValueError:
                         pass
             if removed_warp_inbound:
+                deleted_inbound_tags.add(current.get("warp_tag", default_warp_tag(current)))
                 try:
-                    deleted_inbound_ids.append(listener(inbounds, current["warp_backend_port"], "tcp", "reality")["id"])
+                    entry = listener(inbounds, current["warp_backend_port"], "tcp", "reality")
+                    deleted_inbound_ids.append(entry["id"])
+                    if isinstance(entry.get("tag"), str) and entry["tag"]:
+                        deleted_inbound_tags.add(entry["tag"])
                 except ValueError:
                     pass
 
@@ -487,6 +496,7 @@ def apply_config(
                 directory, desired, inputs, api, force=force_role_conflicts,
                 expected_tags=expected, adding_clients=adding_clients,
                 extra_allow_disabled=disabled_configured_inbound_tags(current),
+                exclude_tags=deleted_inbound_tags,
             )
             role_update = transit.update
         else:
@@ -696,6 +706,7 @@ def apply_config(
                 transit = prepare_transit(
                     directory, desired, inputs, api, force=force_role_conflicts,
                     adding_clients=adding_transit_clients,
+                    exclude_tags=deleted_inbound_tags,
                 )
                 role_update = apply_transit(
                     directory, api, transit,

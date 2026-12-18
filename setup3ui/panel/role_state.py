@@ -418,9 +418,13 @@ def plan_role(
                 previously_managed.add(rule_digest(actual_rules[key]))
                 before[key] = actual_rules[key]
             before[RULE_ORDER] = [key for key in actual_rules if key in keys or key in owned or key in generated]
-            if not (inputs.outbounds or inputs.warp_outbounds) and (
-                previous.get(TRANSIT_PHASE) == "active"
-                or (active and _rule_key(active) in actual_rules and _rule_key(block) not in actual_rules)
+            if (
+                not (inputs.outbounds or inputs.warp_outbounds)
+                and not config["transit"]["allow_pending_exits"]
+                and (
+                    previous.get(TRANSIT_PHASE) == "active"
+                    or (active and _rule_key(active) in actual_rules and _rule_key(block) not in actual_rules)
+                )
             ):
                 raise ValueError("An active transit requires at least one outbound file.")
             if not (inputs.outbounds or inputs.warp_outbounds):

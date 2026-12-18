@@ -329,6 +329,7 @@ class ExitSyncTests(TestCase):
                 ],
             ),
             patch.object(reconfigure, "prepare_host", return_value=None),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
             patch.object(reconfigure, "check_dns"),
             patch.object(reconfigure, "backup_installation", return_value=self.root / "backup"),
             patch.object(reconfigure, "compose"),
@@ -520,3 +521,176 @@ class ExitSyncTests(TestCase):
         ):
             cli.main(["exit", "remove", "--install-dir", str(install_dir)])
         self.assertIn("Exit removal cancelled.", cancel_out.getvalue())
+
+    def test_verify_transit_inbounds_exclude_tags(self) -> None:
+        from setup3ui.panel.inbounds import verify_transit_inbounds
+
+        inbounds = [
+            {"id": 1, "tag": "in-8444-tcp", "enable": True, "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}},
+            {"id": 2, "tag": "in-8450-tcp-en1", "enable": True, "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}},
+            {"id": 3, "tag": "in-8451-xhttp-en1", "enable": False, "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}},
+        ]
+        tags = verify_transit_inbounds(
+            inbounds,
+            ["in-8444-tcp", "in-8450-tcp-en1", "in-8451-xhttp-en1"],
+            exclude_tags={"in-8450-tcp-en1", "in-8451-xhttp-en1"},
+        )
+        self.assertEqual(tags, ["in-8444-tcp"])
+
+    def test_apply_config_exit_remove_runs_real_prepare_and_apply_transit_without_scope_error(self) -> None:
+        import shutil
+        import sqlite3
+        import yaml
+        from contextlib import closing
+        from copy import deepcopy
+        from setup3ui.deploy import role_apply, transit as transit_mod
+
+        (self.root / "caddy-config").mkdir()
+        (self.root / "db").mkdir()
+        with closing(sqlite3.connect(self.root / "db" / "x-ui.db")) as db:
+            db.execute("CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT)")
+            db.execute("INSERT INTO settings (key, value) VALUES ('webBasePath', '/')")
+            db.commit()
+        (self.root / "compose.yml").write_text(yaml.safe_dump({"services": {"panel": {"image": "x-ui"}}}), encoding="utf-8")
+        shutil.copytree(ASSETS / "roles", self.root / "roles")
+        shutil.copytree(ASSETS / "presets", self.root / "presets")
+        ob_dir = self.root / "outbounds"
+        ob_dir.mkdir()
+        en1 = ob_dir / "transit-en1.json"
+        en2 = ob_dir / "transit-en2.json"
+        for p, tag, addr in ((en1, "transit-en1", "en1.example.org"), (en2, "transit-en2", "en2.example.org")):
+            p.write_text(json.dumps({
+                "tag": tag, "protocol": "vless",
+                "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "a.com"}},
+            }), encoding="utf-8")
+
+        base = {
+            "role": "transit",
+            "install_dir": str(self.root),
+            "domain": "ru1.example.org",
+            "email": "ops@example.org",
+            "reality": True,
+            "direct_xhttp": True,
+            "direct_xhttp_path": "/sub-path",
+            "direct_xhttp_tag": "in-8446-xhttp",
+            "reality_sni": ["www.example.org"],
+            "reality_target": "www.example.org:443",
+            "reality_tag": "in-8444-tcp",
+            "nftguard": {"enabled": False},
+        }
+        current = validate_config(base | {
+            "transit": {"outbound_files": [str(en1), str(en2)]},
+            "pinned_exits": [
+                {"exit": "transit-en1", "slug": "en1", "tcp_backend_port": 8450, "xhttp_backend_port": 8451, "local_target_port": 9450},
+                {"exit": "transit-en2", "slug": "en2", "tcp_backend_port": 8452, "xhttp_backend_port": 8453, "local_target_port": 9451},
+            ],
+        })
+        desired_one = validate_config(base | {
+            "transit": {"outbound_files": [str(en1)]},
+            "pinned_exits": [
+                {"exit": "transit-en1", "slug": "en1", "tcp_backend_port": 8450, "xhttp_backend_port": 8451, "local_target_port": 9450},
+            ],
+        })
+        (self.root / "caddy-config" / "Caddyfile").write_bytes(reconfigure.render_caddy(current).encode())
+
+        sniff = {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": False}
+        live_inbounds = [
+            {"id": 1, "port": 8444, "listen": "127.0.0.1", "tag": "in-8444-tcp", "protocol": "vless", "enable": True, "remark": "AUTO", "sniffing": sniff, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {}}, "externalProxy": [{"dest": "ru1.example.org", "port": 443}]}},
+            {"id": 6, "port": 8446, "listen": "127.0.0.1", "tag": "in-8446-xhttp", "protocol": "vless", "enable": True, "remark": "AUTO FAILBACK", "sniffing": sniff, "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/sub-path"}, "realitySettings": {"settings": {}}}},
+            {"id": 2, "port": 8450, "listen": "127.0.0.1", "tag": "in-8450-tcp-en1", "protocol": "vless", "enable": True, "remark": "T1", "sniffing": sniff, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {}}, "externalProxy": [{"dest": "ru1.example.org", "port": 443}]}},
+            {"id": 3, "port": 8451, "listen": "127.0.0.1", "tag": "in-8451-xhttp-en1", "protocol": "vless", "enable": False, "remark": "TF1", "sniffing": sniff, "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/"}, "realitySettings": {"settings": {}}}},
+            {"id": 4, "port": 8452, "listen": "127.0.0.1", "tag": "in-8452-tcp-en2", "protocol": "vless", "enable": True, "remark": "T2", "sniffing": sniff, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {}}, "externalProxy": [{"dest": "ru1.example.org", "port": 443}]}},
+            {"id": 5, "port": 8453, "listen": "127.0.0.1", "tag": "in-8453-xhttp-en2", "protocol": "vless", "enable": False, "remark": "TF2", "sniffing": sniff, "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/"}, "realitySettings": {"settings": {}}}},
+        ]
+        state = {
+            "xray": json.dumps({
+                "routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]},
+                "outbounds": [
+                    {"tag": "api", "protocol": "freedom"},
+                    {"tag": "direct", "protocol": "freedom"},
+                    {"tag": "blocked", "protocol": "blackhole"},
+                ],
+            }),
+            "settings": {"subEnable": False},
+        }
+
+        def api_call(endpoint: str, body=None, **_kwargs):
+            if endpoint == "panel/api/inbounds/list":
+                return [dict(item, streamSettings=json.dumps(item["streamSettings"]), sniffing=json.dumps(item["sniffing"])) for item in live_inbounds]
+            if endpoint.startswith("panel/api/inbounds/del/"):
+                del_id = int(endpoint.rsplit("/", 1)[1])
+                live_inbounds[:] = [item for item in live_inbounds if item["id"] != del_id]
+                return None
+            if endpoint.startswith("panel/api/inbounds/update/"):
+                upd_id = int(endpoint.rsplit("/", 1)[1])
+                for idx, item in enumerate(live_inbounds):
+                    if item["id"] == upd_id:
+                        live_inbounds[idx] = dict(body)
+                        break
+                return None
+            if endpoint == "panel/api/xray/":
+                return {"xraySetting": json.loads(state["xray"]), "outboundTestUrl": "https://www.gstatic.com/generate_204"}
+            if endpoint == "panel/api/xray/update":
+                state["xray"] = body["xraySetting"]
+                return None
+            if endpoint == "panel/api/setting/all":
+                return dict(state["settings"])
+            if endpoint == "panel/api/setting/update":
+                state["settings"] = dict(body)
+                with closing(sqlite3.connect(self.root / "db" / "x-ui.db")) as db:
+                    for key, value in body.items():
+                        db.execute("DELETE FROM settings WHERE key = ?", (key,))
+                        db.execute(
+                            "INSERT INTO settings (key, value) VALUES (?, ?)",
+                            (key, json.dumps(value) if isinstance(value, bool) else str(value)),
+                        )
+                    db.commit()
+                return None
+            if endpoint == "panel/api/xray/routeTest":
+                return {"outboundTag": "blocked"}
+            return None
+
+        api = MagicMock()
+        api.call.side_effect = api_call
+        with (
+            patch.object(reconfigure, "_login", return_value=api),
+            patch.object(reconfigure, "prepare_host", return_value=None),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "backup_installation", return_value=self.root / "backup"),
+            patch.object(reconfigure, "compose"),
+            patch.object(role_apply, "compose"),
+            patch.object(reconfigure, "_panel_health"),
+            patch.object(reconfigure, "check_xray"),
+            patch.object(role_apply, "check_xray"),
+            patch.object(role_apply, "verify_running_xray"),
+            patch.object(transit_mod, "check_xray"),
+            patch.object(transit_mod, "verify_running_xray"),
+            patch.object(transit_mod, "_wait_for_exit", return_value=True),
+        ):
+            reconfigure.apply_config(
+                self.root, current, desired_one, {}, interactive=False, allow_remove_pinned=True, force_role_conflicts=True,
+            )
+        self.assertEqual([i["tag"] for i in live_inbounds], ["in-8444-tcp", "in-8446-xhttp", "in-8450-tcp-en1", "in-8451-xhttp-en1"])
+
+        # Removing the last exit transitions to blocked pending state without scope error.
+        desired_none = validate_config(base | {"transit": {"outbound_files": [], "allow_pending_exits": True}})
+        with (
+            patch.object(reconfigure, "_login", return_value=api),
+            patch.object(reconfigure, "prepare_host", return_value=None),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "backup_installation", return_value=self.root / "backup"),
+            patch.object(reconfigure, "compose"),
+            patch.object(role_apply, "compose"),
+            patch.object(reconfigure, "_panel_health"),
+            patch.object(reconfigure, "check_xray"),
+            patch.object(role_apply, "check_xray"),
+            patch.object(role_apply, "verify_running_xray"),
+            patch.object(transit_mod, "check_xray"),
+            patch.object(transit_mod, "verify_running_xray"),
+            patch.object(transit_mod, "_wait_for_exit", return_value=True),
+        ):
+            reconfigure.apply_config(self.root, deepcopy(desired_one), desired_none, {}, interactive=False, allow_remove_pinned=True)
+        self.assertEqual([i["tag"] for i in live_inbounds], ["in-8444-tcp", "in-8446-xhttp"])
