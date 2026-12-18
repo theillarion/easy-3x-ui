@@ -149,6 +149,20 @@ transit:
 | `subscription_hosts[].pinned_tcp_inbound_ports` | `panel` | Список локальных TCP-портов выделенных маршрутов (`[8450, ...]`), публикуются с `tcp_port` (`443`). Host `remark` автоматически задаётся как `<transit>→<exit-slug>` ([ADR-0006](adr/0006-pinned-transit-host-remark-format.md)). |
 | `subscription_hosts[].pinned_xhttp_inbound_ports` | `panel` | Список локальных XHTTP-портов выделенных маршрутов (`[8451, ...]`), публикуются с `xhttp_port` (`8443`). Host `remark` автоматически задаётся как `<transit>→<exit-slug>` ([ADR-0006](adr/0006-pinned-transit-host-remark-format.md)). |
 
+## Управление exit-нодами на transit
+
+На узле с `role: transit` можно подключать, просматривать и отключать `exit`-ноды без ручного копирования JSON-файлов (`F-007`):
+
+```sh
+sudo setup-3x-ui exit add --url https://master.en3.example.org/panel/
+sudo setup-3x-ui exit list
+sudo setup-3x-ui exit remove
+```
+
+- `exit add --url <url>` принимает либо `Node API token` (`--token-file`, или ввод в терминале), либо логин/пароль/2FA (`--auth-file`, или ввод в терминале; при `--auth-file` без кода 2FA в живом терминале код запрашивается интерактивно). Команда сама сохраняет `transit-<node>.json` и `warp-<node>.json` в `outbounds/` (`0600`), дописывает их в `/opt/3x-ui/config.yml` и применяет конфигурацию (для `--non-interactive` креды локальной панели задаются через `--config`).
+- `exit list` выводит подключённые `exit`-ноды, их адреса, маршруты (`direct`, `warp`) и локальные порты.
+- `exit remove` без `--name` в терминале предлагает выбрать узел по номеру, либо принимает `--name` (`slug`, домен или тег `transit-<node>`). Удаляет инбаунды, правила, Caddy-маршрут и сохранённые файлы без сдвига портов оставшихся `exit`-нод; при удалении последней `exit`-ноды переводит транзит в защитную блокировку (`allow_pending_exits: true`).
+
 ## Создание клиента командой
 
 Новые клиенты получают `xtls-rprx-vision` по умолчанию. Флаг `--flow xtls-rprx-vision` или `--flow none` меняет Flow клиента, сохраняя его UUID. Без флага существующий клиент сохраняет прежний Flow.

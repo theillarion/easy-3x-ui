@@ -102,6 +102,17 @@ def show_status(directory: Path, https: str) -> None:
     )
     for certificate in sorted(certificates):
         run("openssl", "x509", "-in", str(certificate), "-noout", "-subject", "-enddate")
+    try:
+        from setup3ui.config import read_config
+        from setup3ui.panel.exit_sync import list_transit_exits
+
+        cfg = read_config(directory / "config.yml", False, installed=True)
+        if cfg.get("role") == "transit":
+            for item in list_transit_exits(cfg):
+                routes = "direct + warp" if item["warp_tag"] else "direct"
+                print(f"Exit {item['slug']}: {item['address'] or item['outbound_tag']} ({routes})")
+    except (OSError, ValueError):
+        pass
 
 
 def backup_installation(directory: Path) -> Path:

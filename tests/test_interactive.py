@@ -278,3 +278,24 @@ class InteractiveTests(TestCase):
             chosen = ask_reality_sni(transit_ext)
         self.assertIn("loop detected", out.getvalue())
         self.assertEqual(chosen["reality_sni"], ["ok.example.org"])
+
+    def test_transit_wizard_fetches_exit_by_url(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from setup3ui.interactive import Questions, _ask_transit
+        from setup3ui.panel import exit_sync
+
+        with TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "staged"
+            transit_ob = {"tag": "transit-en3", "protocol": "vless"}
+            warp_ob = {"tag": "warp-en3", "protocol": "wireguard"}
+            settings: dict = {}
+            with (
+                patch.object(exit_sync, "STAGED_EXITS_DIR", staged),
+                patch.object(exit_sync, "validate_exit_url", return_value="https://master.en3.example.org:443/p/"),
+                patch.object(exit_sync, "fetch_exit_outbounds_interactive", return_value=("en3", transit_ob, warp_ob)),
+                patch("builtins.input", side_effect=["https://master.en3.example.org/p/", ""]),
+            ):
+                _ask_transit(Questions(), settings)
+            self.assertEqual(settings["outbound_files"], [str(staged / "transit-en3.json")])
+            self.assertEqual(settings["warp_outbound_files"], [str(staged / "warp-en3.json")])

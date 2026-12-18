@@ -647,17 +647,207 @@ def _node_command(argv: list[str], prog: str) -> None:
         parser.exit(1, f"Error: {exc}\n")
 
 
+def _exit_command(argv: list[str], prog: str) -> None:
+    from copy import deepcopy
+    from setup3ui.deploy.managed import managed_directory, operation_lock
+    from setup3ui.deploy.reconfigure import apply_config
+    from setup3ui.panel.exit_sync import (
+        allocate_pinned_ports,
+        fetch_exit_outbounds_interactive,
+        list_transit_exits,
+        preserve_pinned_ports,
+        resolve_exit_target,
+        validate_exit_url,
+        write_exit_outbounds,
+    )
+    from setup3ui.panel.nodes import read_token
+
+    parser = argparse.ArgumentParser(prog=f"{prog} exit", description="Manage transit exit nodes.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    add = commands.add_parser("add", help="Connect an exit node via its panel URL and apply transit config.")
+    add.add_argument("--url", required=True, help="HTTPS address including the exit node's panel base path.")
+    add.add_argument("--token-file", type=Path, help="Private file containing the exit node's Node API token.")
+    add.add_argument("--auth-file", type=Path, help="YAML containing exit admin_username and admin_password.")
+    add.add_argument("--allow-private-address", action="store_true")
+    add.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    add.add_argument("--config", type=Path, help="YAML containing the local transit panel credentials.")
+    add.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
+    add.add_argument("--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.")
+
+    ls = commands.add_parser("list", help="List configured exit nodes on this transit installation.")
+    ls.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    ls.add_argument("--json", action="store_true", help="Print configured exits as JSON.")
+
+    rm = commands.add_parser("remove", help="Disconnect an exit node from this transit installation.")
+    rm.add_argument("--name", help="Exit short name (slug), domain, or outbound tag.")
+    rm.add_argument("--yes", action="store_true", help="Confirm exit removal without prompting.")
+    rm.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    rm.add_argument("--config", type=Path, help="YAML containing the local transit panel credentials.")
+    rm.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
+    rm.add_argument("--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.")
+
+    args = parser.parse_args(argv)
+    try:
+        with operation_lock():
+            directory = managed_directory(args.install_dir)
+            current = read_config(directory / "config.yml", False, installed=True)
+            if current.get("role") != "transit":
+                raise ValueError("Manage exit nodes on an installation with role: transit.")
+            if args.command == "list":
+                exits = list_transit_exits(current)
+                if args.json:
+                    print(json.dumps(exits, indent=2, ensure_ascii=False))
+                elif not exits:
+                    print("No exit nodes configured.")
+                else:
+                    for item in exits:
+                        routes = "direct + warp" if item["warp_tag"] else "direct"
+                        ports = (
+                            f"tcp={item['tcp_port']}, xhttp={item['xhttp_port']}"
+                            if item["tcp_port"] is not None
+                            else "shared"
+                        )
+                        print(f"{item['slug']} | {item['address'] or item['outbound_tag']} | {routes} | {ports}")
+                return
+
+            can_prompt = sys.stdin.isatty() and not args.non_interactive
+            auth = read_config_yaml(args.config) if args.config else {}
+            if not isinstance(auth, dict):
+                raise ValueError("Authentication YAML must be a mapping.")
+
+            if args.command == "add":
+                url = validate_exit_url(args.url, allow_private_address=args.allow_private_address)
+                _, transit_ob, warp_ob = fetch_exit_outbounds_interactive(
+                    url,
+                    token_file=args.token_file,
+                    auth_file=args.auth_file,
+                    read_token_fn=read_token,
+                    read_yaml_fn=read_config_yaml,
+                    interactive=can_prompt,
+                )
+                t_path, w_path = write_exit_outbounds(directory / "outbounds", transit_ob, warp_ob)
+                desired = deepcopy(dict(current))
+                transit = dict(desired.get("transit") or {})
+                outbound_files = list(transit.get("outbound_files") or ())
+                is_new = str(t_path) not in outbound_files
+                if is_new:
+                    outbound_files.append(str(t_path))
+                transit["outbound_files"] = outbound_files
+                transit["allow_pending_exits"] = False
+                warp_files = list(transit.get("warp_outbound_files") or ())
+                if w_path is not None and str(w_path) not in warp_files:
+                    warp_files.append(str(w_path))
+                if warp_files:
+                    transit["warp_outbound_files"] = warp_files
+                    desired["warp_inbound"] = True
+                desired["transit"] = transit
+                if is_new:
+                    desired = allocate_pinned_ports(current, desired, transit_ob["tag"])
+                desired = validate_config(desired)
+                apply_config(
+                    directory,
+                    current,
+                    desired,
+                    auth,
+                    interactive=not args.non_interactive,
+                    force_role_conflicts=args.force_role_conflicts,
+                )
+                return
+
+            exits = list_transit_exits(current)
+            if not exits:
+                raise ValueError("No exit nodes are configured on this transit installation.")
+            if args.name:
+                target = resolve_exit_target(current, args.name)
+            else:
+                if not can_prompt:
+                    raise ValueError("Specify --name when removing an exit non-interactively.")
+                for idx, item in enumerate(exits, 1):
+                    print(f"{idx}. {item['slug']} ({item['address'] or item['outbound_tag']})")
+                choice = input("Exit number to remove: ").strip()
+                if not choice.isdecimal() or not 1 <= int(choice) <= len(exits):
+                    raise ValueError("Choose an exit number from the list.")
+                target = exits[int(choice) - 1]
+            if not args.yes:
+                if not can_prompt:
+                    raise ValueError("Removing an exit requires confirmation. Use --yes to confirm.")
+                reply = input(
+                    f"Back up transit and remove exit {target['slug']} ({target['address'] or target['outbound_tag']})? [y/N] "
+                ).strip().lower()
+                if reply not in {"y", "yes"}:
+                    print("Exit removal cancelled.")
+                    return
+
+            desired = deepcopy(dict(current))
+            transit = dict(desired.get("transit") or {})
+            transit["outbound_files"] = [p for p in transit.get("outbound_files") or () if p != target["outbound_file"]]
+            if target["warp_file"]:
+                transit["warp_outbound_files"] = [
+                    p for p in transit.get("warp_outbound_files") or () if p != target["warp_file"]
+                ]
+            if not transit["outbound_files"]:
+                transit["allow_pending_exits"] = True
+            if not transit.get("warp_outbound_files"):
+                desired["warp_inbound"] = False
+                for key in (
+                    "warp_domain",
+                    "warp_backend_port",
+                    "warp_local_target_port",
+                    "warp_remark",
+                    "warp_tag",
+                    "warp_address",
+                ):
+                    desired.pop(key, None)
+            desired["transit"] = transit
+            desired = preserve_pinned_ports(current, desired)
+            if isinstance(desired.get("pinned_exits"), list) and target["outbound_tag"]:
+                desired["pinned_exits"] = [
+                    item for item in desired["pinned_exits"] if item.get("exit") != target["outbound_tag"]
+                ]
+                if not desired["pinned_exits"]:
+                    desired.pop("pinned_exits", None)
+            desired = validate_config(desired)
+            apply_config(
+                directory,
+                current,
+                desired,
+                auth,
+                interactive=not args.non_interactive,
+                force_role_conflicts=args.force_role_conflicts,
+                allow_remove_pinned=True,
+            )
+            outbounds_dir = (directory / "outbounds").resolve()
+            referenced = set(transit["outbound_files"]) | set(transit.get("warp_outbound_files") or ())
+            for removed_path in (target["outbound_file"], target["warp_file"]):
+                if not removed_path or removed_path in referenced:
+                    continue
+                candidate = Path(removed_path)
+                try:
+                    if candidate.resolve().parent == outbounds_dir:
+                        candidate.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse command arguments and run the selected setup step."""
     parser = argparse.ArgumentParser(
         description="Validate settings, check the host, or print Compose.",
-        epilog="Use 'client add --help' for clients or 'node --help' for direct nodes.",
+        epilog="Use 'client add --help' for clients, 'node --help' for direct nodes, or 'exit --help' for transit exits.",
     )
     raw_args = sys.argv[1:] if argv is None else argv
     if raw_args[:1] == ["client"]:
         _client_command(raw_args[1:], parser.prog)
         return
     if raw_args[:1] == ["node"]:
+        _node_command(raw_args[1:], parser.prog)
+        return
+    if raw_args[:1] == ["exit"]:
+        _exit_command(raw_args[1:], parser.prog)
+        return
         _node_command(raw_args[1:], parser.prog)
         return
     parser.add_argument(

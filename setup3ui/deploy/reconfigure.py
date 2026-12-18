@@ -147,6 +147,7 @@ def apply_config(
     *,
     interactive: bool = True,
     force_role_conflicts: bool = False,
+    allow_remove_pinned: bool = False,
 ) -> None:
     """Apply supported config changes with rollback from a local snapshot."""
     import yaml
@@ -211,6 +212,8 @@ def apply_config(
     current_pinned_by_slug = {item.slug: item for item in current_pinned}
     desired_pinned_by_slug = {item.slug: item for item in desired_pinned}
     added_pinned = [item for item in desired_pinned if item.slug not in current_pinned_by_slug]
+    removed_pinned = [item for item in current_pinned if item.slug not in desired_pinned_by_slug]
+    removed_warp_inbound = has_warp_inbound(current) and not has_warp_inbound(desired)
     migrating_xhttp_to_caddy = has_caddy_xhttp_l4(desired) and not has_caddy_xhttp_l4(current)
     if has_caddy_xhttp_l4(desired) and (
         not has_caddy_xhttp_l4(current)
@@ -250,10 +253,10 @@ def apply_config(
     if role == "transit" and (
         changed & LOCKED_TRANSIT_KEYS
         or added
-        or (has_warp_inbound(current) and not has_warp_inbound(desired))
+        or (not allow_remove_pinned and removed_warp_inbound)
         or (has_caddy_xhttp_l4(current) and not has_caddy_xhttp_l4(desired))
-        or (has_pinned_exits(current) and not has_pinned_exits(desired))
-        or bool(current_pinned_by_slug.keys() - desired_pinned_by_slug.keys())
+        or (not allow_remove_pinned and has_pinned_exits(current) and not has_pinned_exits(desired))
+        or (not allow_remove_pinned and bool(removed_pinned))
     ):
         raise ValueError("Keep the existing client transports when reapplying a transit role.")
     for port in previous_cdns:
@@ -272,6 +275,7 @@ def apply_config(
     enable_changes: dict[int, bool] = {}
     aliases: dict[str, str] = {}
     observed_tags: list[str] = []
+    deleted_inbound_ids: list[int] = []
     api = None
     local_inbounds = current["reality"] or current["direct_xhttp"] or previous_cdns or has_warp_inbound(current) or bool(current_pinned)
     flags: dict[str, str] = {}
@@ -337,7 +341,7 @@ def apply_config(
             if host:
                 host_changes.append(host)
 
-        if has_warp_inbound(current):
+        if has_warp_inbound(current) and not removed_warp_inbound:
             previous = listener(inbounds, current["warp_backend_port"], "tcp", "reality")
             inbound = deepcopy(previous)
             stream = inbound["streamSettings"]
@@ -416,6 +420,24 @@ def apply_config(
                 )
                 if host:
                     host_changes.append(host)
+
+        if allow_remove_pinned:
+            for item in removed_pinned:
+                for port_value, net_name in (
+                    (item.tcp_backend_port, "tcp"),
+                    (item.xhttp_backend_port, "xhttp"),
+                ):
+                    if port_value is None:
+                        continue
+                    try:
+                        deleted_inbound_ids.append(listener(inbounds, port_value, net_name, "reality")["id"])
+                    except ValueError:
+                        pass
+            if removed_warp_inbound:
+                try:
+                    deleted_inbound_ids.append(listener(inbounds, current["warp_backend_port"], "tcp", "reality")["id"])
+                except ValueError:
+                    pass
 
         for port in sorted(previous_cdns):
             backend = next_cdns[port]
@@ -600,7 +622,13 @@ def apply_config(
                     add_inbound(api, inbound, desired, host_label=xhttp_label if is_xhttp else None)
             api.call("panel/api/server/restartXrayService", {})
 
-        if transit and not aliases and (transit.transition or transit.update.changes_settings or adding_transit_clients):
+        if deleted_inbound_ids:
+            assert api is not None
+            for inbound_id in deleted_inbound_ids:
+                mark_database_write()
+                api.call(f"panel/api/inbounds/del/{inbound_id}", {}, sensitive=True, write=True)
+
+        if transit and not aliases and (transit.transition or transit.update.changes_settings or adding_transit_clients or deleted_inbound_ids):
             assert api is not None
             try:
                 role_update = apply_transit(
@@ -614,6 +642,8 @@ def apply_config(
                 _panel_health(directory, current)
                 finish_role(directory, current, exc.pending)
                 pending_timeout = exc
+            if deleted_inbound_ids and not transit.transition and not transit.update.changes_settings:
+                api.call("panel/api/server/restartXrayService", {})
         if pending_timeout is not None:
             print(f"Transit client traffic remains blocked. Backup: {backup}.")
             raise pending_timeout

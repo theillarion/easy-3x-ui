@@ -344,11 +344,47 @@ def _ask_transit(questions: Questions, settings: dict[str, Any]) -> None:
     if settings.get("outbound_files") or settings.get("allow_pending_exits"):
         return
     questions.section("Transit exits")
-    paths = questions.value(
-        "transit.outbound_files", "Outbound JSON files (absolute paths, or Enter if none)", validate=validate_files,
+    first = questions.value(
+        "transit.outbound_files",
+        "Exit panel URL (https://...) or outbound JSON paths (Enter if none)",
+        validate=lambda value: value if not value or value.startswith("https://") else validate_files(value),
     )
-    settings["outbound_files"] = shlex.split(paths)
-    if not paths:
+    if first.startswith("https://"):
+        from setup3ui.config import read_config_yaml
+        from setup3ui.panel.exit_sync import (
+            STAGED_EXITS_DIR,
+            fetch_exit_outbounds_interactive,
+            validate_exit_url,
+            write_exit_outbounds,
+        )
+        from setup3ui.panel.nodes import read_token
+
+        outbound_files: list[str] = []
+        warp_files: list[str] = list(settings.get("warp_outbound_files") or ())
+        current_url = first
+        while current_url:
+            normalized = validate_exit_url(current_url)
+            _, transit_ob, warp_ob = fetch_exit_outbounds_interactive(
+                normalized,
+                read_token_fn=read_token,
+                read_yaml_fn=read_config_yaml,
+                interactive=True,
+            )
+            t_path, w_path = write_exit_outbounds(STAGED_EXITS_DIR, transit_ob, warp_ob)
+            if str(t_path) not in outbound_files:
+                outbound_files.append(str(t_path))
+            if w_path is not None and str(w_path) not in warp_files:
+                warp_files.append(str(w_path))
+            current_url = input("Another exit panel URL (https://..., or Enter to continue): ").strip()
+            if current_url and not current_url.startswith("https://"):
+                raise ValueError("Enter an https:// exit panel URL or press Enter.")
+        settings["outbound_files"] = outbound_files
+        if warp_files:
+            settings["warp_outbound_files"] = warp_files
+        return
+
+    settings["outbound_files"] = shlex.split(first)
+    if not first:
         settings["allow_pending_exits"] = questions.yes(
             "transit.allow_pending_exits", "Install with client traffic blocked until exits are configured?",
         )

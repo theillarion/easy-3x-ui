@@ -167,6 +167,33 @@ def install(
     compose_started = False
     activation_error = None
     try:
+        if config.get("role") == "transit":
+            from setup3ui.panel.exit_sync import STAGED_EXITS_DIR
+
+            transit_cfg = dict(config.get("transit") or {})
+            outbounds_dir = directory / "outbounds"
+            promoted = False
+            for key in ("outbound_files", "warp_outbound_files"):
+                updated_paths = []
+                for path_str in transit_cfg.get(key) or ():
+                    src = Path(path_str)
+                    if src.parent == STAGED_EXITS_DIR and src.is_file():
+                        outbounds_dir.mkdir(mode=0o700, exist_ok=True)
+                        outbounds_dir.chmod(0o700)
+                        dst = outbounds_dir / src.name
+                        atomic_write(dst, src.read_bytes(), 0o600)
+                        src.unlink(missing_ok=True)
+                        updated_paths.append(str(dst))
+                        promoted = True
+                    else:
+                        updated_paths.append(path_str)
+                transit_cfg[key] = updated_paths
+            if promoted:
+                config = dict(config) | {"transit": transit_cfg}
+                try:
+                    STAGED_EXITS_DIR.rmdir()
+                except OSError:
+                    pass
         for name in ("db", "logs"):
             (directory / name).mkdir(mode=0o700)
         for name in ("roles", "presets"):
