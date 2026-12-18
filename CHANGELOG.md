@@ -16,6 +16,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
 ### Добавлено
 
 - Маршрут через Cloudflare WARP по цепочке `client → RU (transit) → EN (exit) → WARP`: поддержка `warp`, `warp_outbound_file`, авторегистрации 3x-ui WARP, служебного клиента `ru1-warp`, выделенного инбаунда `AUTO WARP` на `:443` (`warp.<domain>`) с балансировщиком `proxy-warp` и привязки `subscription_hosts[].warp_inbound_port` (`F-004`).
@@ -25,6 +27,11 @@
 
 - Для роли `exit` выход `direct` (`freedom`) использует `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` при dual-stack `dns.json`, а управляемые инбаунды роли `exit` получают `sniffing.routeOnly: false` при установке и повторном применении (`F-003`).
 - Явные дефолты состояния `FAILBACK`-инбаундов: `DIRECT FAILBACK` (`roles/exit.yml`: `direct_xhttp_enabled: false`) и `#FLAG TRANSIT FAILBACK` (`roles/transit.yml`: `pinned_exits_failback_enabled: false`) создаются в 3x-ui с готовыми ключами и Xray-маршрутами, но выключены по умолчанию (`F-005`).
+- Профили `#FLAG DIRECT сервер` (`roles/exit.yml`: `reality_exclude_from_sub: true`), `#FLAG DIRECT FAILBACK сервер` (`roles/exit.yml`: `direct_xhttp_exclude_from_sub: true`) и `#FLAG TRANSIT FAILBACK сервер` (`roles/transit.yml`: `pinned_exits_failback_exclude_from_sub: true`) по умолчанию исключены из клиентских подписок через `excludeFromSub: true`, сохраняя `enable: true` на `#FLAG DIRECT` для транзитных клиентов `ru1-transit` и `ru1-warp` (`ADR-0005`).
+- Для выделенных транзитных инбаундов (`#FLAG TRANSIT` и `#FLAG TRANSIT FAILBACK`) на `transit` и `panel` поле `remark` у Host-записей автоматически формируется в формате `<transit>→<exit-slug>` (например, `ru1→en1`, `ru1→en2`) для различения нескольких `exit`-нод одной страны в подписке без ручных переопределений (`ADR-0006`).
+- Служебные клиенты на роли `exit` (`exit_client` и `warp_exit_client`) по умолчанию используют `name: auto` и `export_outbound: auto`, формируя уникальные имена `transit-<node>` / `warp-<node>` и файлы `transit-<node>.json` / `warp-<node>.json` из имени узла без конфликтов между несколькими `exit`-нодами (`ADR-0007`).
+- Перенастройка `transit`-нод (`reconfigure`) теперь сопоставляет `pinned_exits` по `slug`, что позволяет переводить `exit`-ноды на уникальные имена клиентов `transit-<node>` / `warp-<node>` без поломки закреплённых маршрутов (`ADR-0007`).
+- Минимальный порог объединённого покрытия кода в CI и локальной песочнице обновлён до `85%` по строкам и ветвям (`tests/sandbox/report.py`, `.github/workflows/ci.yml`, `AGENTS.md`, `docs/testing.md`).
 - Из шаблонов CDN-XHTTP (`selectel.json`, `yandex.json`) удалены избыточные дефолтные ключи `sessionIDPlacement: "path"` и `seqPlacement: "path"` для лучшей совместимости со старыми клиентами Xray (`I-001`, `ADR-0004`).
 
 ## [0.5.0] - 2026-12-18
