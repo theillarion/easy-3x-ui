@@ -368,3 +368,57 @@ class WarpTests(unittest.TestCase):
         api_err.call.side_effect = OSError("down")
         with self.assertRaisesRegex(ValueError, "Could not auto-register Cloudflare WARP"):
             provision_warp_outbound(api_err, {}, self.root)
+
+    def test_warp_keypair_decode_and_fallback_branches(self) -> None:
+        from subprocess import CompletedProcess
+        from setup3ui.panel import warp
+
+        big = self.root / "big.json"
+        big.write_bytes(b"{" + b" " * 1_048_577)
+        big.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "too large"):
+            read_warp_outbound_file(big, DEFAULT_WARP_ENDPOINT)
+
+        priv = "A" * 43 + "="
+        pub = "B" * 43 + "="
+        with patch.object(warp, "compose", return_value=CompletedProcess(["docker"], 0, stdout=f"PrivateKey: {priv}\nPassword (PublicKey): {pub}\n")):
+            self.assertEqual(warp.generate_wg_keypair(self.root), (priv, pub))
+        with (
+            patch.object(warp, "compose", return_value=CompletedProcess(["docker"], 0, stdout="invalid\n")),
+            self.assertRaisesRegex(ValueError, "usable WireGuard keypair"),
+        ):
+            warp.generate_wg_keypair(self.root)
+
+        self.assertEqual(warp._decode_json_obj("   ", "test"), {})
+        with self.assertRaisesRegex(ValueError, "invalid JSON"):
+            warp._decode_json_obj("{", "test")
+        with self.assertRaisesRegex(ValueError, "did not return an object"):
+            warp._decode_json_obj([1], "test")
+
+        with self.assertRaisesRegex(ValueError, "did not include client_id"):
+            warp._reserved_from_client_id("")
+        with self.assertRaisesRegex(ValueError, "not valid base64"):
+            warp._reserved_from_client_id("!!!")
+        with self.assertRaisesRegex(ValueError, "decode to 3 bytes"):
+            warp._reserved_from_client_id("YWI=")
+
+        with self.assertRaisesRegex(ValueError, "interface addresses"):
+            warp._outbound_from_warp_config(priv, {}, DEFAULT_WARP_ENDPOINT)
+        with self.assertRaisesRegex(ValueError, "peer details"):
+            warp._outbound_from_warp_config(priv, {"interface": {"addresses": {"v4": "172.16.0.2"}}}, DEFAULT_WARP_ENDPOINT)
+        with self.assertRaisesRegex(ValueError, "peer public_key"):
+            warp._outbound_from_warp_config(
+                priv,
+                {"interface": {"addresses": {"v6": "fd00::2"}}, "peers": [{}]},
+                DEFAULT_WARP_ENDPOINT,
+            )
+
+        # Invalid existing WARP outbound falls back to auto-registration; missing config raises ValueError
+        bad_tpl = {"outbounds": [{"tag": "warp", "protocol": "wireguard", "settings": {}}]}
+        api = MagicMock()
+        api.call.side_effect = [json.dumps({}), json.dumps({"success": True})]
+        with (
+            patch.object(warp, "generate_wg_keypair", return_value=(priv, pub)),
+            self.assertRaisesRegex(ValueError, "did not return WARP registration config"),
+        ):
+            warp.provision_warp_outbound(api, {}, self.root, existing_template=bad_tpl)

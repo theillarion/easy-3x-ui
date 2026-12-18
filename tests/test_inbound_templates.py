@@ -257,3 +257,114 @@ class InboundTemplateTests(TestCase):
             with self.subTest(template=name):
                 for key in ("sessionIDPlacement", "sessionPlacement", "seqPlacement"):
                     self.assertNotIn(key, xhttp)
+
+    def test_configured_and_disabled_inbound_tags_and_verify_transit_errors(self) -> None:
+        out_a = self.directory / "transit-en1.json"
+        out_a.write_text(
+            json.dumps({
+                "tag": "transit-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "en1.example.org"}},
+            }),
+            encoding="utf-8",
+        )
+        warp_out = self.directory / "warp-en1.json"
+        warp_out.write_text(
+            json.dumps({
+                "tag": "warp-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "22222222-2222-2222-2222-222222222222"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "en1.example.org"}},
+            }),
+            encoding="utf-8",
+        )
+        cfg = validate_config({
+            "role": "transit",
+            "domain": "ru1.example.org",
+            "email": "test@example.org",
+            "https": "caddy",
+            "reality": True,
+            "direct_xhttp": True,
+            "direct_xhttp_enabled": False,
+            "cdn": [{"provider": "yandex", "edge": "edge.example.org"}],
+            "transit": {"outbound_files": [str(out_a)], "warp_outbound_files": [str(warp_out)]},
+            "pinned_exits_enabled": True,
+            "pinned_exits_failback_enabled": False,
+            "pinned_exits": [{"exit": "transit-en1", "enabled": False}],
+        })
+        tags = inbounds.configured_inbound_tags(cfg, verify_sniffing=True)
+        self.assertIn("in-8445-tcp-warp", tags)
+        self.assertIn("in-8450-tcp-en1", tags)
+        self.assertIn("in-8451-xhttp-en1", tags)
+        self.assertIn("in-8080-xhttp-cdn-yandex", tags)
+
+        disabled = inbounds.disabled_configured_inbound_tags(cfg)
+        self.assertEqual(disabled, {"in-8446-xhttp", "in-8450-tcp-en1", "in-8451-xhttp-en1"})
+
+        for bad_inbounds, error in (
+            ("not-a-list", "did not return its inbounds"),
+            (["not-a-dict"], "invalid inbound"),
+            ([{"enable": True, "protocol": "vless", "sniffing": {"enabled": True, "routeOnly": False}}], "without a tag"),
+            ([{"enable": True, "tag": "api", "protocol": "vless", "sniffing": {"enabled": True, "routeOnly": False}}], "reserved or duplicate"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                inbounds.verify_transit_inbounds(bad_inbounds, [])
+
+    def test_prepare_host_write_host_and_create_inbounds_branches(self) -> None:
+        from setup3ui.panel.api import PanelResponseUnavailable
+
+        self.api.call.side_effect = None
+        self.api.call.return_value = "not-a-list"
+        with self.assertRaisesRegex(ValueError, "did not return Hosts"):
+            inbounds.prepare_host(self.api, 1, "new.example.org", 443, xhttp=False)
+
+        self.api.call.return_value = [{"groupId": "g-1", "inboundIds": [1], "hosts": ["old.example.org"], "port": 443}]
+        endpoint, body = inbounds.prepare_host(
+            self.api, 1, "new.example.org", 443, xhttp=False, previous_address="old.example.org",
+        )
+        self.assertEqual(endpoint, "panel/api/hosts/update/g-1")
+        self.assertEqual(body["hosts"], ["new.example.org"])
+
+        self.api.call.return_value = [{"groupId": "g-1", "inboundIds": [1, 2], "hosts": ["new.example.org"], "port": 443}]
+        with self.assertRaisesRegex(ValueError, "Conflicting or shared Host"):
+            inbounds.prepare_host(self.api, 1, "new.example.org", 443, xhttp=False)
+
+        self.api.call.return_value = [{"groupId": "bad id!", "inboundIds": [1], "hosts": ["new.example.org"], "port": 443}]
+        with self.assertRaisesRegex(ValueError, "invalid Host group"):
+            inbounds.prepare_host(self.api, 1, "new.example.org", 443, xhttp=False)
+
+        # write_host tolerates PanelResponseUnavailable when subsequent read matches
+        self.api.call.side_effect = [
+            PanelResponseUnavailable("timeout"),
+            [{"groupId": "g-1", "inboundIds": [1], "hosts": ["new.example.org"], "port": 443, "remark": inbounds.host_remark("new.example.org"), "isDisabled": False}],
+        ]
+        inbounds.write_host(self.api, ("panel/api/hosts/add", {"inboundIds": [1], "hosts": ["new.example.org"], "port": 443}))
+
+        # write_host raises when panel did not retain the Host
+        self.api.call.side_effect = [None, []]
+        with self.assertRaisesRegex(ValueError, "did not retain the Host"):
+            inbounds.write_host(self.api, ("panel/api/hosts/add", {"inboundIds": [1], "hosts": ["new.example.org"], "port": 443}))
+
+        # add_inbound requires integer id for xhttp+reality
+        self.api.call.side_effect = None
+        self.api.call.return_value = {}
+        with self.assertRaisesRegex(ValueError, "did not return an ID"):
+            inbounds.add_inbound(
+                self.api,
+                {"remark": "XHTTP", "port": 8443, "streamSettings": {"network": "xhttp", "security": "reality"}},
+                {"direct_xhttp_address": "x.example.org", "direct_xhttp_port": 8443},
+            )
+
+        # create_inbounds rejects reserved/duplicate tags and skips restart when empty (panel role)
+        with self.assertRaisesRegex(ValueError, "cannot use the reserved API tag"):
+            inbounds.create_inbounds(
+                self.api,
+                validate_config(self.config | {"reality": True, "reality_tag": "api"}),
+                "fixture",
+            )
+
+        self.api.call.reset_mock()
+        panel_cfg = validate_config({"role": "panel", "domain": "p.example.org", "email": "test@example.org"})
+        inbounds.create_inbounds(self.api, panel_cfg, "fixture")
+        self.api.call.assert_not_called()

@@ -235,3 +235,56 @@ class ConfigTests(TestCase):
             payload = raw if "email" in raw else (self.base | raw)
             with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, error):
                 validate_config(payload)
+
+    def test_role_warp_pinned_and_panel_validation_branches(self) -> None:
+        from setup3ui.config import _exit_client, _exit_node_slug
+
+        self.assertEqual(_exit_node_slug({"domain": "---"}), "exit")
+        self.assertEqual(_exit_node_slug({}), "exit")
+        with self.assertRaisesRegex(ValueError, "must be a mapping or false"):
+            _exit_client("bad", False)
+        with self.assertRaisesRegex(ValueError, "must be all or a list of tags"):
+            _exit_client({"name": "c1", "inbounds": 123, "export_inbound": "auto", "export_outbound": "auto"}, False)
+        with self.assertRaisesRegex(ValueError, "must be auto or an inbound tag"):
+            _exit_client({"name": "c1", "inbounds": ["all"], "export_inbound": "", "export_outbound": "auto"}, False)
+
+        transit_base = self.base | {"role": "transit", "transit": {"allow_pending_exits": True}}
+        panel_base = self.base | {"role": "panel"}
+        cases = (
+            (self.base | {"role": "exit", "warp": "yes"}, "warp must be true or false"),
+            (self.base | {"role": "exit", "warp": False, "warp_exit_client": {"name": "w"}}, "warp_exit_client requires warp: true"),
+            (self.base | {"role": "transit", "transit": {"allow_pending_exits": True, "warp_outbound_files": "bad"}}, "warp_outbound_files must be a list"),
+            (transit_base | {"warp_inbound": "yes"}, "warp_inbound must be true or false"),
+            (
+                {
+                    "role": "transit",
+                    "panel_domain": "p.example.org",
+                    "subscription_domain": "s.example.org",
+                    "reality_address": "198.51.100.1",
+                    "reality_sni": ["www.microsoft.com"],
+                    "reality_target": "www.microsoft.com:443",
+                    "email": "ops@example.org",
+                    "transit": {"allow_pending_exits": True},
+                    "warp_inbound": True,
+                },
+                "warp_inbound requires domain or warp_domain",
+            ),
+            (
+                transit_base | {"pinned_exits_enabled": True, "direct_xhttp": False, "direct_xhttp_backend_port": 18443},
+                "direct_xhttp_backend_port requires transit with Caddy",
+            ),
+            (transit_base | {"pinned_exits_enabled": False, "direct_xhttp_backend_port": 18443}, "requires pinned_exits_enabled: true"),
+            (transit_base | {"pinned_exits_enabled": False, "pinned_exits": []}, "requires pinned_exits_enabled: true"),
+            (panel_base | {"panel_nodes": ["bad"]}, r"panel_nodes\[0\] must be a mapping"),
+            (self.base | {"role": "exit", "subscription_hosts": []}, "requires the panel role"),
+            (panel_base | {"subscription_hosts": ["bad"]}, r"subscription_hosts\[0\] must be a mapping"),
+            (panel_base | {"subscription_hosts": [{"node": "", "address": "a.example.org"}]}, "unique, non-empty node name"),
+            (panel_base | {"subscription_hosts": [{"node": "ru1", "address": "a.example.org", "tcp_port": 0}]}, "tcp_port must be a port"),
+            (panel_base | {"subscription_hosts": [{"node": "ru1", "address": "a.example.org", "xhttp_inbound_port": 70000}]}, "xhttp_inbound_port must be a port"),
+            (panel_base | {"subscription_hosts": [{"node": "ru1", "address": "a.example.org", "warp_inbound_port": 0}]}, "warp_inbound_port must be a port"),
+            (panel_base | {"subscription_hosts": [{"node": "ru1", "address": "a.example.org", "warp_port": 443}]}, "requires .*warp_inbound_port"),
+            (panel_base | {"subscription_hosts": [{"node": "ru1", "address": "a.example.org", "pinned_tcp_inbound_ports": [8450, 8450]}]}, "list of unique ports"),
+        )
+        for payload, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                validate_config(payload)
