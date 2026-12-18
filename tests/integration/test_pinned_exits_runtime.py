@@ -425,7 +425,7 @@ class PinnedExitsIntegrationTests(TestCase):
             "routing_file": str(routing_file),
             "dns_file": str(dns_file),
             "transit": {"outbound_files": [str(out_a), str(out_b)]},
-            "pinned_exits": [{"exit": "exit-a", "failback_enabled": True}],
+            "pinned_exits": [{"exit": "exit-a", "failback_enabled": True, "failback_exclude_from_sub": False}],
         })
         with (
             patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}),
