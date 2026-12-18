@@ -5,11 +5,17 @@
 ```text
 features/
 ├── README.md
+├── auto-panel-credentials/
+│   └── README.md
 ├── exit-ipv4-priority/
 │   └── README.md
 ├── exit-warp-route/
 │   └── README.md
+├── panel-auto-subscription-hosts/
+│   └── README.md
 ├── prebuilt-caddy-image/
+│   └── README.md
+├── transit-cli-add-exit/
 │   └── README.md
 ├── transit-pinned-exits/
 │   └── README.md
@@ -24,6 +30,9 @@ features/
 - `F-003` · [Приоритет IPv4 для исходящего трафика на exit-ноде](exit-ipv4-priority/README.md) · Готово
 - `F-004` · [Маршрут через Cloudflare WARP на exit-ноде](exit-warp-route/README.md) · Готово
 - `F-005` · [Выделенные транзитные маршруты к каждой exit-ноде и дефолты FAILBACK](transit-pinned-exits/README.md) · Готово
+- `F-006` · [Автогенерация логина и пароля панели при пустом вводе](auto-panel-credentials/README.md) · Идея
+- `F-007` · [Подключение exit-ноды на transit одной CLI-командой по URL панели](transit-cli-add-exit/README.md) · Идея
+- `F-008` · [Автоматическая настройка subscription_hosts на центральной панели через API node-sync](panel-auto-subscription-hosts/README.md) · Идея
 
 ## Как добавить идею
 
