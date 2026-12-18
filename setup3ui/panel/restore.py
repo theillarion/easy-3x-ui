@@ -10,8 +10,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from setup3ui.config import is_local_reality
 from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_role_state
-from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
+from setup3ui.panel.health import (
+    database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
+)
 from setup3ui.panel.tls import _check_database_is_offline, configure_panel_tls
 
 
@@ -85,6 +88,8 @@ def _restore_health(
         verify_https(config["subscription_domain"], sub_port, paths[1] + "setup-check-missing", {404})
     else:
         verify_subscriptions_disabled(config["subscription_port"])
+    if is_local_reality(config):
+        verify_local_reality_target(config["domain"], config["reality_local_target_port"])
 
 
 def restore_panel(directory: Path, config: Mapping[str, Any], source: Path) -> Path:

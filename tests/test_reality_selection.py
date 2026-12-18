@@ -240,3 +240,146 @@ class RealityTests(TestCase):
             probe.return_value = reality.Probe("two.example.org", None, "timeout")
             with self.assertRaisesRegex(ValueError, "configured REALITY SNI"):
                 reality.resolve_sni(manual)
+
+    def test_external_target_loop_protection_and_local_target_verification(self) -> None:
+        import json
+        import socket
+        from types import SimpleNamespace
+        from setup3ui.panel import health
+
+        cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "reality_sni_mode": "external", "reality_sni": ["www.microsoft.com"],
+            "transit": {"allow_pending_exits": True},
+        })
+        # Non-REALITY port is allowed even on own domain.
+        reality.check_external_target_loop(cfg, "ru1.example.org:9999")
+        # Own domain on REALITY port 443 is rejected.
+        with self.assertRaisesRegex(ValueError, "points to this node's REALITY listener"):
+            reality.check_external_target_loop(cfg, "ru1.example.org:443")
+        # CNAME to own domain is rejected.
+        ip_json = json.dumps([{"addr_info": [{"local": "198.51.100.10"}]}])
+        with (
+            patch.object(reality.subprocess, "run", return_value=CompletedProcess([], 0, ip_json)),
+            patch.object(
+                reality.socket, "getaddrinfo",
+                side_effect=[
+                    OSError("ignore") if False else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", 0))],
+                    [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", 0))],
+                    [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.1", 0))],
+                    [(socket.AF_INET, socket.SOCK_STREAM, 6, "ru1.example.org.", ("93.184.216.34", 443))],
+                ],
+            ),
+            self.assertRaisesRegex(ValueError, "resolves via CNAME"),
+        ):
+            reality.check_external_target_loop(cfg, "alias.example.com:443")
+        # Target resolving to local server IP or loopback on port 443 is rejected.
+        with (
+            patch.object(reality.subprocess, "run", return_value=CompletedProcess([], 0, ip_json)),
+            patch.object(
+                reality.socket, "getaddrinfo",
+                side_effect=[
+                    socket.gaierror("skip"), socket.gaierror("skip"), socket.gaierror("skip"),
+                    [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.10", 443))],
+                ],
+            ),
+            self.assertRaisesRegex(ValueError, "resolves to this server"),
+        ):
+            reality.check_external_target_loop(cfg, "loop.example.com:443")
+        with (
+            patch.object(reality, "_host_addresses", return_value=set()),
+            patch.object(
+                reality.socket, "getaddrinfo",
+                side_effect=[
+                    socket.gaierror("skip"), socket.gaierror("skip"), socket.gaierror("skip"),
+                    [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))],
+                ],
+            ),
+            self.assertRaisesRegex(ValueError, "resolves to this server"),
+        ):
+            reality.check_external_target_loop(cfg, "local.example.com:443")
+        # Unresolvable target with require_resolution=True fails, False passes.
+        with (
+            patch.object(reality, "_host_addresses", return_value=set()),
+            patch.object(reality.socket, "getaddrinfo", side_effect=socket.gaierror("nx")),
+        ):
+            reality.check_external_target_loop(cfg, "missing.example.com:443", require_resolution=False)
+            with self.assertRaisesRegex(ValueError, "Could not resolve"):
+                reality.check_external_target_loop(cfg, "missing.example.com:443", require_resolution=True)
+
+        # verify_local_reality_target checks TLS probe + HTTP 200 + /srv/index.html match.
+        with TemporaryDirectory() as tmp:
+            www = Path(tmp)
+            (www / "index.html").write_bytes(b"<html>MediaFlow</html>")
+
+            class FakeSock:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def sendall(self, _data):
+                    pass
+
+            class FakeTLS(FakeSock):
+                pass
+
+            with (
+                patch.object(health, "probe", return_value=reality.Probe("ru1.example.org", 5)),
+                patch.object(health.ssl, "create_default_context") as ctx,
+                patch.object(health.socket, "create_connection", return_value=FakeSock()),
+                patch.object(health.http.client, "HTTPResponse") as resp_cls,
+            ):
+                ctx.return_value.wrap_socket.return_value = FakeTLS()
+                resp_cls.return_value = SimpleNamespace(status=200, begin=lambda: None, read=lambda: b"<html>MediaFlow</html>", close=lambda: None)
+                health.verify_local_reality_target("ru1.example.org", 9443, www, timeout=0)
+
+                resp_cls.return_value = SimpleNamespace(status=502, begin=lambda: None, read=lambda: b"bad", close=lambda: None)
+                with self.assertRaisesRegex(ValueError, "HTTP check failed.*HTTP 502"):
+                    health.verify_local_reality_target("ru1.example.org", 9443, www, timeout=0)
+
+                resp_cls.return_value = SimpleNamespace(status=200, begin=lambda: None, read=lambda: b"other", close=lambda: None)
+                with self.assertRaisesRegex(ValueError, "did not match /srv/index.html"):
+                    health.verify_local_reality_target("ru1.example.org", 9443, www, timeout=0)
+
+            with (
+                patch.object(health, "probe", return_value=reality.Probe("ru1.example.org", None, "TLS failed")),
+                self.assertRaisesRegex(ValueError, "certificate/TLS check failed"),
+            ):
+                health.verify_local_reality_target("ru1.example.org", 9443, www, timeout=0)
+
+            # www_dir=None, OSError retry, and empty body rejection.
+            with (
+                patch.object(health, "probe", return_value=reality.Probe("ru1.example.org", 5)),
+                patch.object(health.ssl, "create_default_context") as ctx,
+                patch.object(health.socket, "create_connection", side_effect=[OSError("reset"), FakeSock(), FakeSock()]),
+                patch.object(health.http.client, "HTTPResponse") as resp_cls,
+                patch.object(health.time, "monotonic", side_effect=[0.0, 0.1, 0.2, 0.3]),
+                patch.object(health.time, "sleep") as sleep_mock,
+            ):
+                ctx.return_value.wrap_socket.return_value = FakeTLS()
+                resp_cls.side_effect = [
+                    SimpleNamespace(status=200, begin=lambda: None, read=lambda: b"   ", close=lambda: None),
+                    SimpleNamespace(status=200, begin=lambda: None, read=lambda: b"<html>ok</html>", close=lambda: None),
+                ]
+                health.verify_local_reality_target("ru1.example.org", 9443, None, timeout=5.0)
+                self.assertEqual(sleep_mock.call_count, 2)
+
+        # _host_addresses handles subprocess errors gracefully, and resolve_sni skips loop candidates.
+        with patch.object(reality.subprocess, "run", side_effect=OSError("no ip")):
+            self.assertEqual(reality._host_addresses(), set())
+        auto_cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "reality_sni_mode": "external", "reality_sni_auto": True,
+            "reality_sni": ["ru1.example.org", "ok.example.org"],
+            "transit": {"allow_pending_exits": True},
+        })
+        with (
+            patch.object(reality, "scan", return_value=["ru1.example.org"]),
+            patch.object(reality, "probe", return_value=reality.Probe("ok.example.org", 5)),
+            patch.object(reality, "_ping", return_value="unavailable"),
+            redirect_stdout(StringIO()),
+        ):
+            resolved = reality.resolve_sni(auto_cfg)
+            self.assertEqual(resolved["reality_sni"], ["ok.example.org"])

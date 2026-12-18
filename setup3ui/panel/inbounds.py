@@ -1,6 +1,5 @@
 """Build empty inbounds and add them through the local panel."""
 
-import hashlib
 import json
 import re
 import secrets
@@ -9,18 +8,35 @@ from pathlib import Path
 from typing import Any
 
 from setup3ui import ASSETS
+from setup3ui.config import reality_sni_names, reality_target_address
 from setup3ui.host.docker import docker
-from setup3ui.panel.api import PanelAPI
+from setup3ui.host.geo import country_flag
+from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
 
 KEY_COMMAND = 'set -- /app/bin/xray-linux-*; exec "$1" x25519'
 
 
 def default_reality_tag(config: Mapping[str, Any], *, xhttp: bool) -> str:
-    """Use the port that the client connects to."""
+    """Use the actual listener port and transport."""
     if xhttp:
-        return f"xray-xhttp-reality-{config['direct_xhttp_port']}"
-    port = 443 if config["https"] == "caddy" else config["reality_port"]
-    return f"xray-tls-reality-{port}"
+        return f"in-{config['direct_xhttp_port']}-xhttp"
+    port = config["reality_backend_port" if config["https"] == "caddy" else "reality_port"]
+    return f"in-{port}-tcp"
+
+
+def host_remark(address: str) -> str:
+    """Use the first label of the advertised hostname."""
+    return address.split(".", 1)[0]
+
+
+def inbound_remark(config: Mapping[str, Any], value: str, flags: dict[str, str]) -> str:
+    """Resolve the same country once for remarks in this operation."""
+    if "#FLAG" not in value:
+        return value
+    address = config.get("direct_xhttp_address") or config.get("reality_address") or config.get("domain") or config["panel_domain"]
+    if address not in flags:
+        flags[address] = country_flag(address, Path(config["install_dir"]))
+    return value.replace("#FLAG", flags[address])
 
 
 def _template(
@@ -83,12 +99,12 @@ def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str,
     if not private or not public:
         raise ValueError("Xray did not return a usable REALITY key pair.")
     use_caddy = config["https"] == "caddy"
-    names = config["reality_sni"]
+    names = reality_sni_names(config)
     port = config["direct_xhttp_port"] if xhttp else config["reality_backend_port" if use_caddy else "reality_port"]
     stream = inbound["streamSettings"]
     reality = stream["realitySettings"]
     reality.update(
-        target=config.get("reality_target", f"{names[0]}:443"),
+        target=reality_target_address(config),
         serverNames=names,
         privateKey=private.group(1),
         shortIds=[secrets.token_hex(8) for _ in range(8)],
@@ -99,14 +115,20 @@ def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str,
         stream["xhttpSettings"]["path"] = config["direct_xhttp_path"]
     elif use_caddy:
         stream["externalProxy"] = [
-            {"dest": config["reality_address"], "port": 443, "forceTls": "same", "remark": inbound["remark"]}
+            {"dest": config["reality_address"], "port": 443, "forceTls": "same", "remark": host_remark(config["reality_address"])}
         ]
     inbound.update(
+        remark=config.get(f"{name}_remark", inbound["remark"]),
         tag=config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)),
         listen="127.0.0.1" if use_caddy and not xhttp else "",
         port=port,
     )
     return inbound
+
+
+def default_cdn_tag(backend: Mapping[str, Any]) -> str:
+    """Distinguish a CDN listener using its local port and provider."""
+    return f"in-{backend['port']}-xhttp-cdn-{backend['provider']}"
 
 
 def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
@@ -117,16 +139,10 @@ def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any
     proxy = stream["externalProxy"][0]
     proxy["dest"] = backend["edge"]
     proxy.setdefault("port", 443)
-    tag = backend.get("tag") or inbound.get("tag")
-    if not tag:
-        provider = backend["provider"]
-        tag = f"cdn-{provider}-{proxy['port']}"
-        if sum(item["provider"] == provider for item in config.get("cdn", ())) > 1:
-            route = f"{backend['origin']}:{backend['path']}"
-            tag += f"-{hashlib.sha256(route.encode()).hexdigest()[:8]}"
-    inbound["tag"] = tag
+    inbound["tag"] = backend.get("tag") or inbound.get("tag") or default_cdn_tag(backend)
     if "remark" in backend:
-        inbound["remark"] = proxy["remark"] = backend["remark"]
+        inbound["remark"] = backend["remark"]
+    proxy["remark"] = host_remark(backend["edge"])
     return inbound
 
 
@@ -189,15 +205,89 @@ def verify_transit_inbounds(
     return list(dict.fromkeys([*tags, *sorted(local)]))
 
 
+def _hosts(api: PanelAPI, inbound_id: int) -> list[dict[str, Any]]:
+    data = api.call(f"panel/api/hosts/byInbound/{inbound_id}", sensitive=True)
+    if data is None:
+        return []
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise ValueError(f"3x-ui did not return Hosts for inbound {inbound_id}.")
+    return data
+
+
+def prepare_host(
+    api: PanelAPI, inbound_id: int, address: str, port: int, *, xhttp: bool, security: str = "same",
+    previous_address: str | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Prepare an idempotent change to a public endpoint on one inbound."""
+    expected = {"remark": host_remark(address), "isDisabled": False}
+    if xhttp:
+        expected["security"] = "same"
+        expected["muxParams"] = '{"enabled":false}'
+    hosts = _hosts(api, inbound_id)
+
+    def has_endpoint(group: Mapping[str, Any], host: str) -> bool:
+        addresses = group.get("hosts") or ()
+        return f"{host}:{port}" in addresses or (host in addresses and group.get("port") == port)
+
+    matches = [group for group in hosts if has_endpoint(group, address)]
+    if len(matches) == 1 and all(matches[0].get(key) == value for key, value in expected.items()):
+        return None
+    if not matches and previous_address and previous_address != address:
+        matches = [group for group in hosts if has_endpoint(group, previous_address)]
+    if not matches:
+        return "panel/api/hosts/add", expected | {
+            "inboundIds": [inbound_id], "hosts": [address], "port": port, "security": security,
+        }
+    if len(matches) != 1 or matches[0].get("inboundIds") != [inbound_id] or len(matches[0].get("hosts") or ()) != 1:
+        raise ValueError(f"Conflicting or shared Host for inbound {inbound_id} at {address}:{port}.")
+    group = matches[0]
+    group_id = group.get("groupId")
+    if not isinstance(group_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", group_id):
+        raise ValueError(f"3x-ui returned an invalid Host group for inbound {inbound_id}.")
+    return f"panel/api/hosts/update/{group_id}", group | expected | {"hosts": [address], "port": port}
+
+
+def write_host(api: PanelAPI, change: tuple[str, dict[str, Any]]) -> None:
+    """Apply a prepared Host change and verify the resulting endpoint."""
+    endpoint, body = change
+    try:
+        api.call(endpoint, body, sensitive=True, write=True)
+    except PanelResponseUnavailable:
+        # A timed-out write may already have reached the panel.
+        pass
+    inbound_id, = body["inboundIds"]
+    address, = body["hosts"]
+    xhttp = body.get("muxParams") == '{"enabled":false}'
+    if prepare_host(api, inbound_id, address, body["port"], xhttp=xhttp):
+        raise ValueError(f"3x-ui did not retain the Host for inbound {inbound_id}.")
+
+
+def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any]) -> None:
+    """Create an inbound and publish its direct XHTTP endpoint."""
+    created = api.call("panel/api/inbounds/add", inbound, sensitive=True, write=True)
+    stream = inbound["streamSettings"]
+    if stream["network"] == "xhttp" and stream["security"] == "reality":
+        if not isinstance(created, dict) or type(created.get("id")) is not int:
+            raise ValueError("3x-ui did not return an ID for the direct XHTTP inbound.")
+        change = prepare_host(api, created["id"], config["direct_xhttp_address"], inbound["port"], xhttp=True)
+        if change:
+            write_host(api, change)
+    print(f"Added inbound {inbound['remark']} on port {inbound['port']}.")
+
+
 def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> None:
     """Create independent inbounds without clients."""
     inbounds = []
+    flags: dict[str, str] = {}
+    tags = configured_inbound_tags(config)
+    if "api" in tags or len(tags) != len(set(tags)):
+        raise ValueError("Inbound tags must be unique and cannot use the reserved API tag.")
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
             inbounds.append(_reality(image, config, xhttp=xhttp))
     inbounds.extend(_cdn(backend, config) for backend in config["cdn"])
     for inbound in inbounds:
-        api.call("panel/api/inbounds/add", inbound)
-        print(f"Added inbound {inbound['remark']} on port {inbound['port']}.")
+        inbound["remark"] = inbound_remark(config, inbound["remark"], flags)
+        add_inbound(api, inbound, config)
     if inbounds:
         api.call("panel/api/server/restartXrayService", {})

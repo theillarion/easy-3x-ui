@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from setup3ui import ASSETS
+from setup3ui.config import is_local_reality, reality_sni_names
 from setup3ui.host.docker import docker
 
 CADDY_IMAGE = "setup-3x-ui-caddy:2.11.7-l4"
@@ -36,8 +37,17 @@ def prepare_caddy_image(image: str = CADDY_IMAGE, *, refresh: bool = False) -> N
         docker("image", "tag", published, image)
 
 
-def render_caddy(config: Mapping[str, Any]) -> str:
+def render_caddy(
+    config: Mapping[str, Any], *, staging_local_target: tuple[str, int] | None = None,
+) -> str:
     """Use public HTTPS for web services and forward REALITY as raw TCP."""
+    transit_domain = config.get("domain") if config.get("role") == "transit" else None
+    local_target = (
+        (config["domain"], config["reality_local_target_port"])
+        if is_local_reality(config)
+        else staging_local_target
+    )
+    public_transit_site = bool(transit_domain and not is_local_reality(config))
     sections = [
         "{",
         "\temail " + config["email"],
@@ -49,7 +59,7 @@ def render_caddy(config: Mapping[str, Any]) -> str:
             (
                 "\t\tlistener_wrappers {",
                 "\t\t\tlayer4 {",
-                "\t\t\t\t@reality tls sni " + " ".join(config["reality_sni"]),
+                "\t\t\t\t@reality tls sni " + " ".join(reality_sni_names(config)),
                 "\t\t\t\troute @reality {",
                 f"\t\t\t\t\tproxy tcp/127.0.0.1:{config['reality_backend_port']}",
                 "\t\t\t\t}",
@@ -58,9 +68,17 @@ def render_caddy(config: Mapping[str, Any]) -> str:
                 "\t\t}",
             )
         )
+    sections.append("\t}")
+    if local_target is not None:
+        sections.extend(
+            (
+                f"\tservers 127.0.0.1:{local_target[1]} {{",
+                "\t\tprotocols h1 h2",
+                "\t}",
+            )
+        )
     sections.extend(
         (
-            "\t}",
             "}",
             "",
             "(public_tls) {",
@@ -102,4 +120,50 @@ def render_caddy(config: Mapping[str, Any]) -> str:
         sections.extend(
             ("\thandle {", "\t\troot * /srv", "\t\tfile_server", "\t}", "}")
         )
+    if public_transit_site:
+        sections.extend(
+            (
+                "",
+                f"{transit_domain} {{",
+                "\timport public_tls",
+                "\troot * /srv",
+                "\tfile_server",
+                "}",
+            )
+        )
+    if local_target is not None:
+        target_domain, target_port = local_target
+        if public_transit_site and target_domain == transit_domain:
+            sections.extend(
+                (
+                    "",
+                    f"https://:{target_port} {{",
+                    "\tbind 127.0.0.1",
+                    f"\t@site host {target_domain}",
+                    "\thandle @site {",
+                    "\t\troot * /srv",
+                    "\t\tfile_server",
+                    "\t}",
+                    "\thandle {",
+                    "\t\tabort",
+                    "\t}",
+                    "}",
+                )
+            )
+        else:
+            sections.extend(
+                (
+                    "",
+                    f"http://{target_domain} {{",
+                    "\tredir https://{host}{uri} 308",
+                    "}",
+                    "",
+                    f"https://{target_domain}:{target_port} {{",
+                    "\tbind 127.0.0.1",
+                    "\timport public_tls",
+                    "\troot * /srv",
+                    "\tfile_server",
+                    "}",
+                )
+            )
     return "\n".join(sections) + "\n"

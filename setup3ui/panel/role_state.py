@@ -244,6 +244,26 @@ def _remove_owned_transit_objects(template: dict[str, Any], owned: Mapping[str, 
         ]
 
 
+def retag_role_state(
+    previous: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Carry ownership across a verified template rename."""
+    if not previous:
+        return {}
+    objects = dict(previous["objects"])
+    observed = _rules_by_key(before) | _observed_transit_objects(before)
+    updated = _rules_by_key(after) | _observed_transit_objects(after)
+    for key in objects.keys() & observed.keys() & updated.keys():
+        if objects[key] == _fingerprints({key: observed[key]})[key]:
+            objects[key] = _fingerprints({key: updated[key]})[key]
+    old_rules = before.get("routing", {}).get("rules", [])
+    new_rules = after.get("routing", {}).get("rules", [])
+    stamps = {rule_digest(old): rule_digest(new) for old, new in zip(old_rules, new_rules, strict=True)}
+    return dict(previous) | {"objects": objects} | {
+        key: [stamps.get(stamp, stamp) for stamp in previous[key]] for key in ORDER_KEYS if key in previous
+    }
+
+
 def blocked_transit_plan(plan: RolePlan, tags: Sequence[str]) -> RolePlan:
     """Keep a ready plan's components while blocking client traffic for activation."""
     template = with_transit_block(plan.template, tags)
@@ -294,7 +314,7 @@ def plan_role(
 ) -> RolePlan:
     """Build desired settings and identify edited or removed objects before writing."""
     role = config["role"]
-    changes = {"subEnable": config["subscription_enabled"]} | inputs.subscription
+    changes = dict(inputs.xui_settings)
     owned = previous.get("objects", {})
     if role == "panel" and (not settings.get("subJsonURI") or "setting/subJsonURI" in owned):
         domain = config["subscription_domain"]
@@ -303,10 +323,11 @@ def plan_role(
         if not isinstance(path, str) or not path.startswith("/") or not path.endswith("/"):
             raise ValueError("3x-ui returned an invalid JSON subscription path.")
         changes["subJsonURI"] = urlunsplit(("https", authority, path, "", ""))
-    after = {"setting/" + key: _normalized_setting(key, value) for key, value in changes.items()}
-    before = {
-        "setting/" + key: _normalized_setting(key, settings[key]) for key in changes if key in settings
-    }
+    # YAML owns its explicit values. Drift detection covers the generated URI and Xray objects.
+    uri_key = "setting/subJsonURI"
+    after = {uri_key: changes["subJsonURI"]} if "subJsonURI" in changes else {}
+    before = {uri_key: settings["subJsonURI"]} if "subJsonURI" in changes and "subJsonURI" in settings else {}
+    owned = {key: digest for key, digest in owned.items() if not key.startswith("setting/") or key == uri_key}
     desired_template = deepcopy(dict(template))
     order_state = {}
 

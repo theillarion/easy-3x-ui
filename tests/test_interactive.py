@@ -244,3 +244,37 @@ class InteractiveTests(TestCase):
             with patch.dict(os.environ, {"COLUMNS": "32"}), redirect_stdout(TerminalStream()) as narrow:
                 Terminal().box("Installation complete", lines)
         self.assertEqual(narrow.getvalue().splitlines(), lines)
+
+    def test_transit_interactive_mode_selection_local_and_external(self) -> None:
+        from setup3ui.interactive import ask_transit_reality_mode
+
+        with patch("builtins.input", side_effect=["local"]):
+            self.assertEqual(ask_transit_reality_mode("ru1.example.org"), "local")
+        with patch("builtins.input", side_effect=["external"]):
+            self.assertEqual(ask_transit_reality_mode("ru1.example.org"), "external")
+        with (
+            patch.dict(os.environ, {"SUDO_USER": "fixture"}, clear=True),
+            patch("builtins.input", side_effect=["transit", "ru1.example.org", "ops@example.org", "", "", "-", "-", "", "y", "external"]),
+            patch("setup3ui.interactive.probe", return_value=Probe("www.cloudflare.com", 5)),
+            patch("setup3ui.host.reality._ping", return_value="unavailable"),
+        ):
+            cfg = ask_config(select_role=True, choose_sni=False)
+            self.assertEqual(cfg["reality_sni_mode"], "external")
+            self.assertNotIn("reality_local_target_port", cfg)
+
+        # Manual SNI rejecting a looping target.
+        transit_ext = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "reality_sni_mode": "external", "reality_sni": ["www.microsoft.com"],
+            "transit": {"allow_pending_exits": True},
+        })
+        with (
+            patch("builtins.input", side_effect=["n", "loop.example.org", "ok.example.org"]),
+            patch("setup3ui.interactive.check_external_target_loop", side_effect=[ValueError("loop detected"), None]),
+            patch("setup3ui.interactive.probe", return_value=Probe("ok.example.org", 5)),
+            patch("setup3ui.host.reality._ping", return_value="unavailable"),
+            redirect_stdout(StringIO()) as out,
+        ):
+            chosen = ask_reality_sni(transit_ext)
+        self.assertIn("loop detected", out.getvalue())
+        self.assertEqual(chosen["reality_sni"], ["ok.example.org"])

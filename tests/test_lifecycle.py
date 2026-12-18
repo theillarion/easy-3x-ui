@@ -7,7 +7,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from setup3ui.config import validate_config
 from setup3ui.deploy import lifecycle
@@ -177,3 +177,94 @@ class LifecycleTests(TestCase):
             self.compose.call_args_list,
             [call(self.app, "down"), call(self.app, "down")],
         )
+
+    def test_remove_and_replace_panel_node_sync_config_and_rollback(self) -> None:
+        import yaml
+
+        panel_cfg = {
+            "role": "panel",
+            "https": "caddy",
+            "domain": "example.org",
+            "panel_domain": "master.example.org",
+            "subscription_domain": "gateway.example.org",
+            "email": "ops@example.org",
+            "panel_nodes": [{"name": "RU1", "url": "https://old.example.org/", "token_file": "/root/ru1.token", "inbounds": ["all"], "allow_private_address": False}],
+            "subscription_hosts": [{"node": "RU1", "address": "ru1.example.org", "tcp_port": 443, "tcp_inbound_port": 8444, "xhttp_port": 8443}],
+        }
+        (self.app / "config.yml").write_text(yaml.safe_dump(panel_cfg, sort_keys=False), encoding="utf-8")
+        api = Mock()
+
+        with self.assertRaisesRegex(ValueError, "role: panel"):
+            lifecycle.remove_panel_node(self.app, {"role": "transit"}, api, "RU1", interactive=False, confirmed=True)
+
+        with patch.object(lifecycle, "prepare_node_remove", return_value=Mock(name="RU1", node_id=1, guid="g1", inbound_tags=("tcp",))) as prep:
+            prep.return_value.name = "RU1"
+            with self.assertRaisesRegex(ValueError, "--yes"):
+                lifecycle.remove_panel_node(self.app, panel_cfg, api, "RU1", interactive=False, confirmed=False)
+            with patch("builtins.input", return_value="n"):
+                lifecycle.remove_panel_node(self.app, panel_cfg, api, "RU1", interactive=True, confirmed=False)
+            self.assertIn("cancelled", self.output.getvalue())
+
+            def do_remove(_api, _removal, *, before_write=None):
+                if before_write:
+                    before_write()
+
+            with patch.object(lifecycle, "apply_node_remove", side_effect=do_remove):
+                lifecycle.remove_panel_node(self.app, panel_cfg, api, "RU1", interactive=False, confirmed=True)
+            updated = yaml.safe_load((self.app / "config.yml").read_text(encoding="utf-8"))
+            self.assertEqual(updated["panel_nodes"], [])
+            self.assertIn("subscription_hosts", self.output.getvalue())
+
+        new_opt = {"name": "RU1", "url": "https://new.example.org/", "token_file": "/root/ru1.token", "inbounds": ["all"], "allow_private_address": False}
+        repl = Mock(in_place=False)
+        repl.name = "RU1"
+        with patch.object(lifecycle, "prepare_node_replace", return_value=repl):
+            def fail_midway(_api, _repl, *, before_write=None, config=None):
+                if before_write:
+                    before_write()
+                self.db.write_bytes(b"corrupted")
+                raise ValueError("boom")
+
+            with (
+                patch.object(lifecycle, "apply_node_replace", side_effect=fail_midway),
+                patch.object(lifecycle, "restore_snapshot", side_effect=lambda d, b: self.db.write_bytes(b"existing database")) as rest,
+                self.assertRaisesRegex(ValueError, "boom"),
+            ):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=False, confirmed=True)
+            rest.assert_called_once()
+            self.assertEqual(self.db.read_bytes(), b"existing database")
+            self.assertIn("Previous installation restored", self.output.getvalue())
+
+            def succeed(_api, _repl, *, before_write=None, config=None):
+                if before_write:
+                    before_write()
+
+            with patch.object(lifecycle, "apply_node_replace", side_effect=succeed):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=False, confirmed=True)
+            updated = yaml.safe_load((self.app / "config.yml").read_text(encoding="utf-8"))
+            self.assertEqual(updated["panel_nodes"][0]["url"], "https://new.example.org/")
+
+            with self.assertRaisesRegex(ValueError, "role: panel"):
+                lifecycle.replace_panel_node(self.app, {"role": "exit"}, api, new_opt, interactive=False, confirmed=True)
+            with self.assertRaisesRegex(ValueError, "--yes"):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=False, confirmed=False)
+            with patch("builtins.input", return_value="n"):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=True, confirmed=False)
+            self.assertIn("Node replacement cancelled", self.output.getvalue())
+
+            with (
+                patch.object(lifecycle, "apply_node_replace", side_effect=fail_midway),
+                patch.object(lifecycle, "restore_snapshot", side_effect=OSError("disk full")),
+                self.assertRaisesRegex(ValueError, "Could not roll back.*disk full"),
+            ):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=False, confirmed=True)
+
+            # In-place replacement runs without --yes even non-interactively; absent panel_nodes leaves config.yml untouched.
+            repl_in_place = Mock(in_place=True)
+            repl_in_place.name = "OTHER"
+            with (
+                patch.object(lifecycle, "prepare_node_replace", return_value=repl_in_place),
+                patch.object(lifecycle, "apply_node_replace") as apply_in_place,
+            ):
+                lifecycle.replace_panel_node(self.app, panel_cfg, api, new_opt, interactive=False, confirmed=False)
+            apply_in_place.assert_called_once()

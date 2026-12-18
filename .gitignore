@@ -15,6 +15,7 @@ coverage-report/
 .DS_Store
 
 # Local setup files and backups
+/local-configs/
 /config.yml
 /config.yaml
 .env

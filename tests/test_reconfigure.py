@@ -82,7 +82,6 @@ class ReconfigureTests(TestCase):
             "gateway.example.org",
             2096,
             tls_at_panel=False,
-            subscription_enabled=None,
         )
         self.assertIn("other.example.org", self.caddyfile.read_text(encoding="utf-8"))
         self.assertEqual(
@@ -144,7 +143,7 @@ class ReconfigureTests(TestCase):
         current = self.current | {"direct_xhttp": True, "direct_xhttp_tag": "xhttp-existing"}
         desired = current | {"direct_xhttp_path": "/new"}
         entries = [{
-            "id": 1, "tag": "xhttp-existing", "remark": "Existing", "protocol": "vless",
+            "id": 1, "tag": "xhttp-existing", "remark": "Existing", "protocol": "vless", "port": 8443,
             "settings": {"clients": [{"email": "existing-client"}]},
             "streamSettings": {
                 "network": "xhttp", "security": "reality",
@@ -154,6 +153,9 @@ class ReconfigureTests(TestCase):
         }]
 
         def update(endpoint: str, *args: object, **kwargs: object) -> list[dict[str, object]]:
+            if "/hosts/" in endpoint:
+                return [{"hosts": ["master.example.org"], "port": 8443, "remark": "master",
+                         "security": "same", "isDisabled": False, "muxParams": '{"enabled":false}'}]
             if "update" in endpoint:
                 self.db.write_bytes(b"new database")
                 self.db.with_name("x-ui.db-journal").write_bytes(b"stale journal")
@@ -347,29 +349,6 @@ class ReconfigureTests(TestCase):
         self.snapshot.assert_not_called()
         self.compose.assert_not_called()
 
-    def test_inbound_is_selected_by_tag_and_remark_is_printed(self) -> None:
-        api = self.login.return_value
-        api.call.return_value = [
-            {"tag": "desired", "remark": "Other inbound", "id": 1, "protocol": "vless"},
-            {"tag": "other", "remark": "desired", "id": 2, "protocol": "vless"},
-        ]
-        output = StringIO()
-        with redirect_stdout(output):
-            inbound = reconfigure._inbound(api, "desired")
-        self.assertEqual(inbound["id"], 1)
-        self.assertIn("Inbound desired: Other inbound", output.getvalue())
-        for received, error in (
-            ([], "got 0"),
-            ([inbound, inbound], "got 2"),
-            ({}, "did not return its inbounds"),
-        ):
-            api.call.return_value = received
-            with (
-                self.subTest(received=received),
-                self.assertRaisesRegex(ValueError, error),
-            ):
-                reconfigure._inbound(api, "desired")
-
     def test_login_requires_terminal_for_two_factor_and_accepts_code_interactively(self) -> None:
         with (
             patch.object(reconfigure, "settings", return_value={}),
@@ -414,11 +393,16 @@ class ReconfigureTests(TestCase):
                 stream["xhttpSettings"] = {"path": "/old/"}
             entries.append({
                 "id": index, "tag": tag, "remark": tag, "protocol": "vless",
+                "port": 8444 if network == "raw" else 8443,
                 "settings": {"clients": [{"email": "existing-client"}]},
                 "streamSettings": json.dumps(stream) if network == "raw" else stream,
             })
         api = self.login.return_value
-        api.call.return_value = entries
+        api.call.side_effect = lambda endpoint, *_args, **_kwargs: (
+            [{"hosts": ["front.example.org"], "port": 8443, "remark": "front",
+              "security": "same", "isDisabled": False, "muxParams": '{"enabled":false}'}]
+            if "/hosts/" in endpoint else entries
+        )
         reconfigure.apply_config(self.root, current, desired, {})
         updates = {args[0]: args[1] for args, _ in api.call.call_args_list if "update" in args[0]}
         self.assertEqual(set(updates), {"panel/api/inbounds/update/1", "panel/api/inbounds/update/2"})
@@ -429,7 +413,133 @@ class ReconfigureTests(TestCase):
             self.assertEqual(reality["shortIds"], ["fixture-short-id"])
             self.assertEqual(reality["target"], "new.example.org:9443")
             self.assertEqual(reality["settings"]["serverName"], "new.example.org")
-        self.assertEqual(entries[0]["streamSettings"]["externalProxy"][0]["dest"], "front.example.org")
-        self.assertEqual(entries[1]["streamSettings"]["xhttpSettings"]["path"], "/new/")
-        api.call.assert_called_with("panel/api/server/restartXrayService", {})
+        self.assertEqual(updates["panel/api/inbounds/update/1"]["streamSettings"]["externalProxy"][0]["dest"], "front.example.org")
+        self.assertEqual(updates["panel/api/inbounds/update/2"]["streamSettings"]["xhttpSettings"]["path"], "/new/")
+        api.call.assert_any_call("panel/api/server/restartXrayService", {})
         self.assertEqual(yaml.safe_load(self.config.read_text()), desired)
+
+    def test_transit_mode_switch_staging_and_rollback(self) -> None:
+        import shutil
+        from setup3ui import ASSETS
+
+        shutil.copytree(ASSETS / "roles", self.root / "roles")
+        shutil.copytree(ASSETS / "presets", self.root / "presets")
+        www = self.root / "www"
+        www.mkdir()
+        (www / "index.html").write_bytes(b"<html>MediaFlow</html>")
+        outbound = self.root / "exit.json"
+        outbound.write_text(json.dumps({"tag": "exit-a", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}}))
+        ext_cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "fixture@example.org",
+            "install_dir": str(self.root), "reality_sni_mode": "external",
+            "reality_sni": ["www.microsoft.com"], "transit": {"outbound_files": [str(outbound)]},
+        })
+        loc_cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "fixture@example.org",
+            "install_dir": str(self.root), "reality_sni_mode": "local",
+            "transit": {"outbound_files": [str(outbound)]},
+        })
+        ext_caddy = render_caddy(ext_cfg)
+        self.caddyfile.write_text(ext_caddy, encoding="utf-8")
+        (self.backup / "Caddyfile").write_text(ext_caddy, encoding="utf-8")
+        self.config.write_text(yaml.safe_dump(ext_cfg), encoding="utf-8")
+        (self.backup / "config.yml").write_text(self.config.read_text(), encoding="utf-8")
+
+        entries = [
+            {
+                "id": 1, "tag": "in-8444-tcp", "remark": ext_cfg["reality_remark"], "protocol": "vless", "port": 8444, "enable": True,
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                "settings": {"clients": [{"email": "c1"}]},
+                "streamSettings": {
+                    "network": "tcp", "security": "reality",
+                    "realitySettings": {"privateKey": "k1", "shortIds": ["s1"], "serverNames": ["www.microsoft.com"], "target": "www.microsoft.com:443", "settings": {"serverName": "www.microsoft.com"}},
+                    "externalProxy": [{"dest": "ru1.example.org", "port": 443}],
+                },
+            },
+            {
+                "id": 2, "tag": "in-8443-xhttp", "remark": ext_cfg["direct_xhttp_remark"], "protocol": "vless", "port": 8443, "enable": True,
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                "settings": {"clients": [{"email": "c2"}]},
+                "streamSettings": {
+                    "network": "xhttp", "security": "reality",
+                    "realitySettings": {"privateKey": "k2", "shortIds": ["s2"], "serverNames": ["www.microsoft.com"], "target": "www.microsoft.com:443", "settings": {"serverName": "www.microsoft.com"}},
+                    "xhttpSettings": {"path": "/"},
+                },
+            },
+        ]
+        api = self.login.return_value
+        api.call.side_effect = lambda endpoint, *_a, **_k: (
+            [{"hosts": ["ru1.example.org"], "port": 443 if endpoint.endswith("/1") else 8443,
+              "remark": "ru1", "security": "same", "isDisabled": False,
+              **({} if endpoint.endswith("/1") else {"muxParams": '{"enabled":false}'})}]
+            if "/hosts/" in endpoint else entries
+        )
+        fake_transit = type("T", (), {
+            "update": type("U", (), {"changes_xray": False, "changes_settings": False, "previous": {}, "plan": type("P", (), {"state": {}, "template": {}})()})(),
+            "transition": False, "tags": ["in-8444-tcp", "in-8443-xhttp"], "exits": frozenset(["exit-a"]),
+        })()
+
+        # Locked transit keys remain rejected.
+        with self.assertRaisesRegex(ValueError, "Keep the existing client transports"):
+            reconfigure.apply_config(self.root, ext_cfg, ext_cfg | {"direct_xhttp_path": "/bad"}, {})
+
+        # Busy port 9443 or foreign port 80 blocks transition.
+        self.listeners.return_value = [(9443, "127.0.0.1:9443", ["python3 (PID 1)"])]
+        with self.assertRaisesRegex(ValueError, "TCP port 9443 is in use"):
+            reconfigure.apply_config(self.root, ext_cfg, loc_cfg, {})
+        self.listeners.return_value = [(80, "0.0.0.0:80", ["nginx (PID 2)"])]
+        with self.assertRaisesRegex(ValueError, "TCP port 80 for ACME HTTP-01"):
+            reconfigure.apply_config(self.root, ext_cfg, loc_cfg, {})
+        self.listeners.return_value = []
+
+        # Staging failure rolls back Caddyfile without stopping panel.
+        with (
+            patch.object(reconfigure, "prepare_transit", return_value=fake_transit),
+            patch.object(reconfigure, "finish_role"),
+            patch.object(reconfigure, "verify_local_reality_target", side_effect=ValueError("ACME failed")),
+            self.assertRaisesRegex(ValueError, "ACME failed"),
+        ):
+            reconfigure.apply_config(self.root, ext_cfg, loc_cfg, {})
+        self.assertEqual(self.caddyfile.read_text(encoding="utf-8"), ext_caddy)
+        self.assertFalse(any("stop" in c.args for c in self.compose.call_args_list))
+
+        # Successful external -> local updates both inbounds and switches Caddyfile.
+        with (
+            patch.object(reconfigure, "prepare_transit", return_value=fake_transit),
+            patch.object(reconfigure, "finish_role"),
+            patch.object(reconfigure, "verify_local_reality_target") as verify_local,
+        ):
+            reconfigure.apply_config(self.root, ext_cfg, loc_cfg, {})
+        verify_local.assert_called_once_with("ru1.example.org", 9443, www)
+        self.assertIn("https://ru1.example.org:9443 {", self.caddyfile.read_text(encoding="utf-8"))
+        updates = {args[0]: args[1] for args, _ in api.call.call_args_list if "update" in args[0]}
+        self.assertEqual(set(updates), {"panel/api/inbounds/update/1", "panel/api/inbounds/update/2"})
+        for entry in updates.values():
+            self.assertEqual(entry["streamSettings"]["realitySettings"]["serverNames"], ["ru1.example.org"])
+            self.assertEqual(entry["streamSettings"]["realitySettings"]["target"], "127.0.0.1:9443")
+
+        # Switching local -> external runs loop check and probes before changing Caddy/inbounds.
+        self.caddyfile.write_text(render_caddy(loc_cfg), encoding="utf-8")
+        self.config.write_text(yaml.safe_dump(loc_cfg), encoding="utf-8")
+        api.call.reset_mock()
+        # External TLS probe failure prevents switching local -> external.
+        with (
+            patch.object(reconfigure, "prepare_transit", return_value=fake_transit),
+            patch.object(reconfigure, "check_external_target_loop"),
+            patch.object(reconfigure, "probe", return_value=type("P", (), {"name": "www.microsoft.com", "milliseconds": None, "error": "timeout"})()),
+            patch.object(reconfigure, "report_probes", return_value=[]),
+            self.assertRaisesRegex(ValueError, "configured REALITY SNI failed"),
+        ):
+            reconfigure.apply_config(self.root, loc_cfg, ext_cfg, {})
+
+        with (
+            patch.object(reconfigure, "prepare_transit", return_value=fake_transit),
+            patch.object(reconfigure, "finish_role"),
+            patch.object(reconfigure, "check_external_target_loop") as loop_check,
+            patch.object(reconfigure, "probe", return_value=type("P", (), {"name": "www.microsoft.com", "milliseconds": 5, "error": ""})()),
+            patch.object(reconfigure, "report_probes", return_value=["www.microsoft.com"]),
+        ):
+            reconfigure.apply_config(self.root, loc_cfg, ext_cfg, {})
+        loop_check.assert_called_once_with(ext_cfg, require_resolution=True)
+        self.assertIn("\nru1.example.org {", self.caddyfile.read_text(encoding="utf-8"))
+        self.assertNotIn("127.0.0.1:9443", self.caddyfile.read_text(encoding="utf-8"))

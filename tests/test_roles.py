@@ -57,9 +57,12 @@ class RoleTests(TestCase):
         self.assertTrue(config["nftguard"]["enable_vk_output"])
         self.assertEqual(config["nftguard"]["allow_cidrs"], "192.0.2.7/32")
         self.assertFalse(self.config("transit", transit={"allow_pending_exits": True})["nftguard"]["enable_vk_output"])
-        panel = self.config("panel", panel={"sub_json_enable": False}, subscription_domain="sub.example.org")
-        settings = load_role_inputs(panel).subscription
-        self.assertEqual(settings["subDomain"], "sub.example.org")
+        override = self.root / "xui-settings.yml"
+        override.write_text("subJsonEnable: false\n", encoding="utf-8")
+        panel = self.config("panel", xui_settings_file=str(override), subscription_domain="sub.example.org")
+        settings = load_role_inputs(panel).xui_settings
+        self.assertEqual(len(settings), 13)
+        self.assertNotIn("subDomain", settings)
         self.assertFalse(settings["subJsonEnable"])
         self.assertEqual(settings["subJsonDns"], "")
         self.assertIn("DirectSites", json.loads(settings["subJsonRoutingRules"]))
@@ -68,16 +71,14 @@ class RoleTests(TestCase):
     def test_invalid_role_config(self) -> None:
         cases = [
             ({"role": "unknown"}, "role must be"),
-            ({"subscription_enabled": "false"}, "subscription_enabled must"),
-            ({"panel": {}}, "panel settings require"),
+            ({"subscription_enabled": "false"}, "Unknown config fields: subscription_enabled"),
+            ({"panel": {}}, "Unknown config fields: panel"),
             ({"transit": {}}, "transit settings require"),
             ({"role": "exit", "dns_file": "local.json"}, "absolute path"),
             ({"role": "panel", "routing_file": "/routing.json"}, "requires the transit or exit"),
             ({"role": "panel", "reality": True}, "does not support client"),
-            ({"role": "panel", "panel": []}, "panel must be a mapping"),
-            ({"role": "panel", "panel": {"sub_json_enable": 1}}, "sub_json_enable must"),
-            ({"role": "panel", "panel": {"sub_json_dns": {}}}, "must be a string"),
-            ({"role": "panel", "panel": {"sub_json_routing_rules": "relative.json"}}, "absolute path"),
+            ({"xui_settings_file": "settings.yml"}, "absolute path"),
+            ({"role": "transit", "transit": []}, "transit must be a mapping"),
             ({"role": "transit"}, "requires outbound files"),
             ({"role": "transit", "transit": {"outbound_files": "file"}}, "must be a list"),
             ({"role": "transit", "transit": {"outbound_files": ["relative.json"]}}, "absolute path"),
@@ -90,10 +91,6 @@ class RoleTests(TestCase):
         for changes, error in cases:
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, error):
                 validate_config(BASE | changes)
-        self.assertEqual(
-            validate_config(BASE | {"role": "panel", "panel": {"unused": True}}, force=True)["panel"],
-            {"sub_json_enable": True, "sub_json_dns": ""},
-        )
 
     def test_installed_profile_and_presets_take_precedence(self) -> None:
         initial = self.config("exit")
@@ -122,6 +119,7 @@ class RoleTests(TestCase):
         (self.directory / "config.yml").touch()
         profiles = self.directory / "roles"
         profiles.mkdir()
+        shutil.copytree(ASSETS / "presets", self.directory / "presets")
         profile = profiles / "exit.yml"
         profile.write_text("[]", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "must be a mapping"):
@@ -149,8 +147,6 @@ class RoleTests(TestCase):
                 load_role_inputs(self.config("exit", routing_file=self.write_json("routing.json", data)))
         with self.assertRaisesRegex(ValueError, "servers must be a list"):
             load_role_inputs(self.config("exit", dns_file=self.write_json("dns.json", {"servers": {}})))
-        with self.assertRaisesRegex(ValueError, "valid JSON"):
-            load_role_inputs(self.config("panel", panel={"sub_json_dns": "invalid"}))
         with self.assertRaisesRegex(ValueError, r"Could not read transit.outbound_files\[0\]"):
             load_role_inputs(self.config("transit", transit={"outbound_files": [str(self.root / "missing.json")]}))
         with self.assertRaisesRegex(ValueError, "must define an outbound"):
@@ -248,7 +244,7 @@ class RoleTests(TestCase):
 
     def test_transit_preview_adds_actual_terminal_rule_and_redacts_outbound(self) -> None:
         tag = "custom-tcp"
-        config = self.transit(reality_tag=tag, direct_xhttp_port=9443)
+        config = self.transit(reality_tag=tag, direct_xhttp_port=9445)
         inputs = load_role_inputs(config)
         output = render_xray_template(config, inputs)
         self.assertEqual(output["routing"]["domainStrategy"], "IPOnDemand")
@@ -256,7 +252,7 @@ class RoleTests(TestCase):
         self.assertEqual(output["routing"]["balancers"][0]["fallbackTag"], "blocked")
         self.assertEqual(output["observatory"]["subjectSelector"], ["exit-fixture"])
         self.assertEqual(output["routing"]["rules"][-1], {
-            "type": "field", "inboundTag": [tag, "xray-xhttp-reality-9443"], "balancerTag": "proxy",
+            "type": "field", "inboundTag": [tag, "in-9445-xhttp"], "balancerTag": "proxy",
         })
         self.assertNotIn("fixture-only-credential", json.dumps(output))
         self.assertNotIn("exit.example.org", json.dumps(output))
@@ -268,7 +264,7 @@ class RoleTests(TestCase):
         first, blocked, *_ = pending["routing"]["rules"]
         self.assertEqual(first["inboundTag"], ["api"])
         self.assertEqual(blocked["outboundTag"], "blocked")
-        self.assertIn("xray-tls-reality-443", blocked["inboundTag"])
+        self.assertIn("in-8444-tcp", blocked["inboundTag"])
         self.assertNotIn("balancers", pending["routing"])
         self.assertNotIn("dns", pending)
 
@@ -358,7 +354,7 @@ class RoleTests(TestCase):
         }}
         with (
             patch.dict(os.environ, {"SUDO_USER": "fixture"}, clear=True),
-            patch("builtins.input", side_effect=["transit", json.dumps(path)]),
+            patch("builtins.input", side_effect=["transit", json.dumps(path), ""]),
         ):
             wizard = validate_config(ask_config(defaults, select_role=True, choose_sni=False))
         self.assertEqual(wizard, self.config("transit", transit={"outbound_files": [path]}))
@@ -372,7 +368,7 @@ class RoleTests(TestCase):
             with (
                 self.subTest(reply=reply),
                 patch.dict(os.environ, {"SUDO_USER": "fixture"}, clear=True),
-                patch("builtins.input", side_effect=["transit", "", reply]),
+                patch("builtins.input", side_effect=["transit", "", reply, ""]),
             ):
                 wizard = ask_config(defaults, select_role=True, choose_sni=False)
                 if reply:

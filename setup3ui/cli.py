@@ -13,15 +13,19 @@ from typing import TYPE_CHECKING, Any
 
 from setup3ui.config import (
     AUTH_FIELDS,
+    DEFAULT_LOCAL_TARGET_PORT,
     DEFAULTS,
     DOMAIN,
     RUN_FIELDS,
     SNI_RUN_FIELDS,
-    _load_yaml,
     _run_options,
+    is_local_reality,
     merge_config,
     port_plan,
     read_config,
+    read_config_yaml,
+    reality_sni_names,
+    reality_target_address,
     use_saved_paths,
     validate_config,
 )
@@ -30,19 +34,55 @@ if TYPE_CHECKING:
     from setup3ui.install_draft import Draft
 
 
+def _backup_reality_defaults(database: Path) -> dict[str, Any]:
+    import sqlite3
+    from contextlib import closing
+
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            rows = db.execute("SELECT stream_settings FROM inbounds WHERE enable = 1 AND protocol = 'vless'").fetchall()
+    except sqlite3.Error:
+        return {}
+    for (raw_stream,) in rows:
+        try:
+            stream = json.loads(raw_stream or "{}")
+        except ValueError:
+            continue
+        if not isinstance(stream, dict) or stream.get("security") != "reality":
+            continue
+        reality = stream.get("realitySettings")
+        if not isinstance(reality, dict):
+            continue
+        names = [name.lower() for name in (reality.get("serverNames") or ()) if isinstance(name, str) and DOMAIN.fullmatch(name)]
+        target = reality.get("target")
+        if not names or not isinstance(target, str) or ":" not in target:
+            continue
+        host, _, port = target.rpartition(":")
+        if not port.isdecimal() or not 1 <= int(port) <= 65535:
+            continue
+        if host == "127.0.0.1":
+            return {"reality_sni_mode": "local", "reality_local_target_port": int(port), "domain": names[0]}
+        if DOMAIN.fullmatch(host):
+            return {"reality_sni": names, "reality_target": f"{host.lower()}:{port}"}
+    return {}
+
+
 def backup_defaults(source: Path) -> dict[str, Any]:
     """Offer panel domains and ports found in a backup."""
     from setup3ui.panel.restore import settings
 
-    values = settings(source / "x-ui.db" if source.is_dir() else source)
+    database = source / "x-ui.db" if source.is_dir() else source
+    values = settings(database)
     defaults: dict[str, Any] = {}
     bundled_config = source / "config.yml"
     if source.is_dir() and bundled_config.is_file():
         config = read_config(bundled_config, False, restoring=True)
-        excluded = AUTH_FIELDS | {"install_dir", "docker_user"}
+        excluded = AUTH_FIELDS | {"install_dir", "docker_user", "xui_settings_file", "panel_nodes"}
         defaults.update({key: value for key, value in config.items() if key not in excluded})
-    elif values.get("webListen") == "127.0.0.1" and not values.get("webCertFile"):
-        defaults["https"] = "caddy"
+    else:
+        if values.get("webListen") == "127.0.0.1" and not values.get("webCertFile"):
+            defaults["https"] = "caddy"
+        defaults.update(_backup_reality_defaults(database))
     for label, key in (("panel", "web"), ("subscription", "sub")):
         domain = values.get(f"{key}Domain", "")
         if DOMAIN.fullmatch(domain):
@@ -87,18 +127,41 @@ def change_reality_sni(directory: Path) -> None:
     """Run SNI selection against a managed configuration and apply it on confirmation."""
     from setup3ui.deploy.managed import managed_directory, operation_lock
     from setup3ui.deploy.reconfigure import apply_config
-    from setup3ui.interactive import ask_reality_sni
+    from setup3ui.interactive import ask_reality_sni, ask_transit_reality_mode
 
     directory = managed_directory(directory)
     path = directory / "config.yml"
     current = read_config(path, False, installed=True)
     if not (current["reality"] or current["direct_xhttp"]):
         raise ValueError("Enable TCP REALITY or direct XHTTP REALITY first.")
-    selected = ask_reality_sni(current)
-    current_target = current.get("reality_target", f"{current['reality_sni'][0]}:443")
-    print(f"Current REALITY SNI: {', '.join(current['reality_sni'])}, target: {current_target}")
-    print(f"Proposed REALITY SNI: {', '.join(selected['reality_sni'])}, target: {selected['reality_target']}")
-    if current["reality_sni"] == selected["reality_sni"] and current_target == selected["reality_target"]:
+    if current.get("role") == "transit" and current["https"] == "caddy" and current["reality"] and "domain" in current:
+        mode = ask_transit_reality_mode(current["domain"], current.get("reality_sni_mode", "local"))
+        if mode == "local":
+            candidate = {
+                key: value for key, value in current.items() if key not in {"reality_sni", "reality_target"}
+            } | {
+                "reality_sni_mode": "local",
+                "reality_local_target_port": current.get("reality_local_target_port", DEFAULT_LOCAL_TARGET_PORT),
+            }
+        else:
+            temp = {key: value for key, value in current.items() if key != "reality_local_target_port"} | {
+                "reality_sni_mode": "external",
+            }
+            candidate = temp | ask_reality_sni(temp)
+    else:
+        candidate = current | ask_reality_sni(current)
+    proposed = validate_config(candidate)
+    current_names = reality_sni_names(current)
+    current_target = reality_target_address(current)
+    proposed_names = reality_sni_names(proposed)
+    proposed_target = reality_target_address(proposed)
+    print(f"Current REALITY SNI: {', '.join(current_names)}, target: {current_target}")
+    print(f"Proposed REALITY SNI: {', '.join(proposed_names)}, target: {proposed_target}")
+    if (
+        current_names == proposed_names
+        and current_target == proposed_target
+        and current.get("reality_sni_mode") == proposed.get("reality_sni_mode")
+    ):
         print("Settings already match.")
         return
     if input("Apply these REALITY settings? [y/N] ").strip().lower() not in {"y", "yes"}:
@@ -107,7 +170,7 @@ def change_reality_sni(directory: Path) -> None:
     with operation_lock():
         if read_config(path, False, installed=True) != current:
             raise ValueError("Settings changed during SNI selection. Run reality-sni again.")
-        apply_config(directory, current, validate_config(current | selected), {}, interactive=True)
+        apply_config(directory, current, proposed, {}, interactive=True)
 
 
 def deploy_when_requested(*, required: bool = False) -> None:
@@ -149,15 +212,18 @@ def _install_summary(config: dict[str, Any]) -> None:
         "Subscriptions": f"{config['subscription_domain']}:{config['subscription_port']}",
         "ACME HTTP": str(ports["ACME HTTP"]),
     }
-    if config.get("role", "none") != "none":
-        summary["Role"] = config["role"]
-    if not config.get("subscription_enabled", True):
-        summary["Subscriptions"] = "Disabled"
-    if config.get("role") == "transit":
+    role = config.get("role", "none")
+    if role != "none":
+        summary["Role"] = role
+    if role != "none" or "xui_settings_file" in config:
         from setup3ui.panel.roles import load_role_inputs
 
-        tags = [outbound["tag"] for outbound in load_role_inputs(config).outbounds]
-        summary["Transit exits"] = ", ".join(tags) if tags else "Pending, client traffic blocked"
+        inputs = load_role_inputs(config)
+        if inputs.xui_settings.get("subEnable") is False:
+            summary["Subscriptions"] = "Disabled"
+        if role == "transit":
+            tags = [outbound["tag"] for outbound in inputs.outbounds]
+            summary["Transit exits"] = ", ".join(tags) if tags else "Pending, client traffic blocked"
     if "Caddy HTTPS" in ports:
         summary["Caddy HTTPS"] = str(ports["Caddy HTTPS"])
     if config["reality"]:
@@ -168,9 +234,12 @@ def _install_summary(config: dict[str, Any]) -> None:
     for index, cdn in enumerate(config["cdn"], 1):
         summary[f"CDN {index} ({cdn['provider']})"] = f"{cdn['edge']} → {cdn['origin']}:{cdn['port']}{cdn['path']}"
     if config["reality"] or config["direct_xhttp"]:
-        names = config["reality_sni"]
-        summary["REALITY SNI"] = ", ".join(names)
-        summary["REALITY target"] = config.get("reality_target", f"{names[0]}:443")
+        if "reality_sni_mode" in config:
+            summary["REALITY SNI mode"] = config["reality_sni_mode"]
+        if "REALITY local target" in ports:
+            summary["REALITY local target"] = f"127.0.0.1:{ports['REALITY local target']}"
+        summary["REALITY SNI"] = ", ".join(reality_sni_names(config))
+        summary["REALITY target"] = reality_target_address(config)
     guard = config["nftguard"]
     summary["Scanner protection"] = (
         ("Dry run" if guard["dry_run"] else "Enforcing") if guard["enabled"] else "Disabled"
@@ -292,7 +361,11 @@ def _interactive_install(args: argparse.Namespace, *, menu: bool, explicit_direc
                 select_role=source is None,
             )
             raw["install_dir"] = directory
-            choose_sni = source is None and raw["role"] == "none" and (raw["reality"] or raw["direct_xhttp"])
+            choose_sni = (
+                source is None
+                and (raw["reality"] or raw["direct_xhttp"])
+                and (raw["role"] == "none" or (raw["role"] == "transit" and raw.get("reality_sni_mode") == "external"))
+            )
             try:
                 config = validate_config(raw, pending_sni=choose_sni, restoring=source is not None)
                 if source is None:
@@ -305,6 +378,10 @@ def _interactive_install(args: argparse.Namespace, *, menu: bool, explicit_direc
                 continue
             break
         if source is None and config["role"] != "none":
+            if choose_sni:
+                config.update(ask_reality_sni(config, questions=questions))
+                config = validate_config(config)
+                raw = dict(config)
             confirmed_config = _confirm_role_config(raw, config, draft)
             if confirmed_config is None:
                 return []
@@ -367,7 +444,7 @@ def _confirm_role_config(
 
 
 def _role_overrides(raw: dict[str, Any], path: Path) -> dict[str, Any]:
-    explicit = _load_yaml(path)
+    explicit = read_config_yaml(path)
     if not isinstance(explicit, dict):
         raise ValueError("The node overrides YAML must be a mapping.")
     if RUN_FIELDS.intersection(explicit) or any(
@@ -386,9 +463,17 @@ def _use_installed_settings(
     use_saved_paths(raw, current, config)
     if isinstance(raw, dict) and "nftguard" not in raw:
         config["nftguard"] = current["nftguard"]
+    sni_fields = {"reality_sni_mode", "reality_sni", "reality_target", "reality_local_target_port"} | SNI_RUN_FIELDS
+    if isinstance(raw, dict) and not sni_fields.intersection(raw):
+        for field in ("reality_sni_mode", "reality_local_target_port", "reality_sni", "reality_target"):
+            if field in current:
+                config[field] = current[field]
+            else:
+                config.pop(field, None)
     for field in ("reality_tag", "direct_xhttp_tag"):
-        if field in current:
-            config.setdefault(field, current[field])
+        saved = current.get(field)
+        if saved and not re.fullmatch(r"xray-(?:tls|xhttp)-reality-\d+", saved):
+            config.setdefault(field, saved)
     return validate_config(config)
 
 
@@ -436,18 +521,137 @@ def _interactive_backup(draft: "Draft", explicit_source: Path | None) -> tuple[P
 
 def _check_role_files(config: dict[str, Any]) -> None:
     """Check inputs and targets before a fresh installation or standalone validation."""
-    if config["role"] == "none":
-        return
     from setup3ui.panel.roles import load_role_inputs, render_xray_template
+    from setup3ui.panel.nodes import check_node_files
 
+    check_node_files(config)
     inputs = load_role_inputs(config)
-    if not (Path(config["install_dir"]) / "config.yml").is_file():
+    if config["role"] != "none" and not (Path(config["install_dir"]) / "config.yml").is_file():
         render_xray_template(config, inputs)
+
+
+def _client_command(argv: list[str], prog: str) -> None:
+    from setup3ui.deploy.managed import managed_directory, operation_lock
+    from setup3ui.deploy.reconfigure import _login
+    from setup3ui.panel.clients import FLOW_CHOICES, prepare_client
+
+    parser = argparse.ArgumentParser(prog=f"{prog} client", description="Manage VLESS clients.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="Create a client or attach an existing client to more inbounds.")
+    add.add_argument("--name", required=True, help="Client name shown in 3x-ui.")
+    add.add_argument("--inbound", action="append", required=True, help="Repeat for each tag, or use all.")
+    add.add_argument("--flow", choices=FLOW_CHOICES, help="Client flow. New clients default to xtls-rprx-vision.")
+    add.add_argument("--export-outbound", type=Path, help="Write an Xray outbound to this absolute JSON path.")
+    add.add_argument("--export-inbound", help="Tag of the selected inbound to export.")
+    add.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    add.add_argument("--config", type=Path, help="YAML containing the current panel credentials.")
+    args = parser.parse_args(argv)
+    try:
+        if args.export_outbound and (
+            not args.export_outbound.is_absolute() or args.export_outbound.suffix != ".json"
+            or not args.export_outbound.parent.is_dir()
+        ):
+            raise ValueError("--export-outbound requires an absolute JSON file path in an existing directory.")
+        if args.export_inbound and not args.export_outbound:
+            raise ValueError("--export-inbound requires --export-outbound.")
+        with operation_lock():
+            directory = managed_directory(args.install_dir)
+            config = read_config(directory / "config.yml", False, installed=True)
+            auth = read_config_yaml(args.config) if args.config else {}
+            if not isinstance(auth, dict):
+                raise ValueError("Authentication YAML must be a mapping.")
+            api = _login(directory, config, auth, interactive=not args.config)
+            prepare_client(
+                api, config, args.name, args.inbound,
+                export_path=args.export_outbound, export_tag=args.export_inbound, flow=args.flow,
+            ).apply(api)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+
+
+def _node_command(argv: list[str], prog: str) -> None:
+    from setup3ui.deploy.lifecycle import remove_panel_node, replace_panel_node
+    from setup3ui.deploy.managed import managed_directory, operation_lock
+    from setup3ui.deploy.reconfigure import _login
+    from setup3ui.panel.nodes import apply_nodes, node_options, prepare_nodes, validate_node_name
+
+    parser = argparse.ArgumentParser(prog=f"{prog} node", description="Manage direct 3x-ui nodes.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("add", "Register one node and synchronize its own inbounds."),
+        ("replace", "Replace an existing direct node registration (e.g., after reinstalling the node)."),
+    ):
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--name", required=True)
+        sub.add_argument("--url", required=True, help="HTTPS address including the node's panel base path.")
+        sub.add_argument("--token-file", required=True, help="Absolute path to the node's private API token file.")
+        sub.add_argument("--inbound", action="append", required=True, help="Repeat local tags, or use all.")
+        sub.add_argument("--allow-private-address", action="store_true")
+        if name == "replace":
+            sub.add_argument(
+                "--no-reattach-clients", action="store_true",
+                help="Skip re-attaching existing clients to replaced node inbounds.",
+            )
+            sub.add_argument("--yes", action="store_true", help="Confirm node replacement without prompting.")
+        sub.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+        sub.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
+
+    remove = commands.add_parser("remove", help="Remove a direct node and its synced inbounds.")
+    remove.add_argument("--name", required=True)
+    remove.add_argument("--yes", action="store_true", help="Confirm node removal without prompting.")
+    remove.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    remove.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "remove":
+            node_name = validate_node_name(args.name, "node")
+            options = None
+        else:
+            options = node_options({
+                "name": args.name, "url": args.url, "token_file": args.token_file,
+                "inbounds": args.inbound, "allow_private_address": args.allow_private_address,
+            }, "node")
+            node_name = options["name"]
+        with operation_lock():
+            directory = managed_directory(args.install_dir)
+            config = read_config(directory / "config.yml", False, installed=True)
+            if config["role"] != "panel":
+                raise ValueError("Manage nodes on the installation with role: panel.")
+            auth = read_config_yaml(args.config) if args.config else {}
+            if not isinstance(auth, dict):
+                raise ValueError("Authentication YAML must be a mapping.")
+            api = _login(directory, config, auth, interactive=not args.config)
+            if args.command == "add":
+                assert options is not None
+                apply_nodes(api, prepare_nodes(api, [options]))
+            elif args.command == "remove":
+                remove_panel_node(
+                    directory, config, api, node_name, interactive=sys.stdin.isatty(), confirmed=args.yes,
+                )
+            else:
+                assert options is not None
+                replace_panel_node(
+                    directory, config, api, options, interactive=sys.stdin.isatty(), confirmed=args.yes,
+                    reattach_clients=not args.no_reattach_clients,
+                )
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
 
 
 def main(argv: list[str] | None = None) -> None:
     """Parse command arguments and run the selected setup step."""
-    parser = argparse.ArgumentParser(description="Validate settings, check the host, or print Compose.")
+    parser = argparse.ArgumentParser(
+        description="Validate settings, check the host, or print Compose.",
+        epilog="Use 'client add --help' for clients or 'node --help' for direct nodes.",
+    )
+    raw_args = sys.argv[1:] if argv is None else argv
+    if raw_args[:1] == ["client"]:
+        _client_command(raw_args[1:], parser.prog)
+        return
+    if raw_args[:1] == ["node"]:
+        _node_command(raw_args[1:], parser.prog)
+        return
     parser.add_argument(
         "action",
         nargs="?",
@@ -498,7 +702,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.",
     )
-    raw_args = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(raw_args)
     try:
         explicit_directory = any(arg == "--install-dir" or arg.startswith("--install-dir=") for arg in raw_args)
@@ -515,7 +718,7 @@ def main(argv: list[str] | None = None) -> None:
             change_reality_sni(args.install_dir)
             return
         if args.action == "install" and args.config:
-            raw = _load_yaml(args.config)
+            raw = read_config_yaml(args.config)
             if not isinstance(raw, dict):
                 raise ValueError("The YAML config must be a mapping.")
             action, source, confirmed = _run_options(raw)
@@ -580,7 +783,7 @@ def main(argv: list[str] | None = None) -> None:
                 show_status,
             )
 
-            directory = managed_directory(args.install_dir)
+            directory = args.install_dir if args.action == "uninstall" else managed_directory(args.install_dir)
             if args.action == "backup":
                 with operation_lock():
                     print(f"Backup: {backup_installation(directory)}")
@@ -612,7 +815,7 @@ def main(argv: list[str] | None = None) -> None:
                     or input("Back up and reset the database and token? [y/N] ").strip().lower() not in {"y", "yes"}
                 ):
                     raise ValueError("Database reset was not confirmed.")
-                auth = _load_yaml(args.config) if args.config else {}
+                auth = read_config_yaml(args.config) if args.config else {}
                 if not isinstance(auth, dict):
                     raise ValueError("Authentication YAML must be a mapping.")
                 with operation_lock():
@@ -628,6 +831,7 @@ def main(argv: list[str] | None = None) -> None:
                 ):
                     raise ValueError("Data removal was not confirmed.")
                 with operation_lock():
+                    directory = managed_directory(directory, allow_country_cache_only=args.purge_data)
                     uninstall(directory, purge=args.purge_data)
             return
         if args.config is None and (args.action != "adopt" or not sys.stdin.isatty()):
@@ -644,7 +848,7 @@ def main(argv: list[str] | None = None) -> None:
                 print("Install cancelled.")
                 return
         elif defaults:
-            raw = _load_yaml(args.config)
+            raw = read_config_yaml(args.config)
             if not isinstance(raw, dict):
                 raise ValueError("The YAML config must be a mapping.")
             config = validate_config(merge_config(defaults, raw), args.force, restoring=True)
@@ -656,6 +860,10 @@ def main(argv: list[str] | None = None) -> None:
             )
         if args.action in {"validate", "install"} and not args.backup_source:
             _check_role_files(config)
+        elif args.action == "install" and "xui_settings_file" in config:
+            from setup3ui.panel.xui_settings import read_xui_settings
+
+            read_xui_settings(Path(config["xui_settings_file"]))
         if args.action == "adopt" and SNI_RUN_FIELDS.intersection(config):
             raise ValueError("Run REALITY SNI selection separately after adoption.")
         if args.action == "install":
@@ -677,7 +885,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 current = read_config(saved, False, installed=True)
                 check_same_role(current, config)
-                config = _use_installed_settings(_load_yaml(args.config), current, config)
+                config = _use_installed_settings(read_config_yaml(args.config), current, config)
                 template = render_live_role(
                     directory, config, load_role_inputs(config), force=args.force_role_conflicts,
                 )
@@ -734,7 +942,6 @@ def main(argv: list[str] | None = None) -> None:
                 config["panel_port"],
                 config["subscription_domain"],
                 config["subscription_port"],
-                subscription_enabled=config.get("subscription_enabled", True),
             )
             if backup:
                 print(f"Database backup: {backup}")
@@ -763,21 +970,12 @@ def main(argv: list[str] | None = None) -> None:
                 local_config = Path(config["install_dir"]) / "config.yml"
                 if local_config.is_file():
                     current = read_config(local_config, False, installed=True)
-                    explicit_subscription = False
                     if args.backup_source:
                         raise ValueError("Use restore to replace a database in an existing installation.")
-                    if args.config:
-                        incoming = _load_yaml(args.config)
-                        explicit_subscription = (
-                            isinstance(incoming, dict)
-                            and "subscription_enabled" in incoming
-                            and not args.config.samefile(local_config)
-                        )
-                    else:
-                        incoming = None
+                    incoming = read_config_yaml(args.config) if args.config else None
                     config = _use_installed_settings(incoming, current, config)
                     comparable = {key: value for key, value in config.items() if key not in AUTH_FIELDS}
-                    if current != comparable or config["role"] != "none" or explicit_subscription:
+                    if current != comparable or config["role"] != "none" or "xui_settings_file" in config:
                         from setup3ui.deploy.managed import managed_directory
                         from setup3ui.deploy.reconfigure import apply_config
 
@@ -785,8 +983,6 @@ def main(argv: list[str] | None = None) -> None:
                         options = {"interactive": not args.config}
                         if args.force_role_conflicts:
                             options["force_role_conflicts"] = True
-                        if explicit_subscription:
-                            options["manage_subscriptions"] = True
                         apply_config(
                             managed_directory(local_config.parent),
                             current,

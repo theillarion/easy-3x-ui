@@ -193,3 +193,45 @@ class ConfigTests(TestCase):
             self.assertEqual(config["panel_domain"], "master.example.org")
             for key in ("action", "backup_file", "confirm"):
                 self.assertNotIn(key, config)
+
+    def test_transit_reality_sni_mode_and_ports(self) -> None:
+        transit_base = self.base | {"role": "transit", "transit": {"allow_pending_exits": True}}
+        local_cfg = validate_config(transit_base)
+        self.assertEqual(local_cfg["reality_sni_mode"], "local")
+        self.assertEqual(local_cfg["reality_local_target_port"], 9443)
+        self.assertNotIn("reality_sni", local_cfg)
+        self.assertNotIn("reality_target", local_cfg)
+        self.assertEqual(port_plan(local_cfg)["REALITY local target"], 9443)
+        self.assertEqual(validate_config(local_cfg), local_cfg)
+
+        custom_port = validate_config(transit_base | {"reality_local_target_port": 9445})
+        self.assertEqual(custom_port["reality_sni_mode"], "local")
+        self.assertEqual(port_plan(custom_port)["REALITY local target"], 9445)
+
+        legacy = validate_config(transit_base | {"reality_sni": ["www.microsoft.com"]})
+        self.assertEqual(legacy["reality_sni_mode"], "external")
+        self.assertNotIn("reality_local_target_port", legacy)
+
+        restoring = validate_config(transit_base, restoring=True)
+        self.assertEqual(restoring["reality_sni_mode"], "external")
+        self.assertNotIn("reality_local_target_port", restoring)
+
+        cases = (
+            ({"reality_sni_mode": "invalid"}, "local or external"),
+            ({"role": "exit", "reality_sni_mode": "local"}, "requires role: transit"),
+            ({"role": "transit", "https": "certbot", "reality_sni_mode": "local", "transit": {"allow_pending_exits": True}}, "requires role: transit"),
+            ({"role": "transit", "reality": False, "reality_sni_mode": "local", "transit": {"allow_pending_exits": True}}, "requires role: transit"),
+            ({"role": "transit", "panel_domain": "p.example.org", "subscription_domain": "s.example.org", "email": "t@example.org", "reality_sni_mode": "local", "transit": {"allow_pending_exits": True}}, "requires domain"),
+            (transit_base | {"reality_sni_mode": "local", "reality_sni": ["www.microsoft.com"]}, "Remove reality_sni"),
+            (transit_base | {"reality_sni_mode": "local", "reality_target": "www.microsoft.com:443"}, "Remove reality_sni"),
+            (transit_base | {"reality_sni_mode": "external", "reality_local_target_port": 9443}, "requires reality_sni_mode: local"),
+            (transit_base | {"reality_sni_mode": "external", "reality_sni": ["example.org"]}, "site names"),
+            (transit_base | {"panel_domain": "example.org"}, "domain must differ"),
+            (transit_base | {"cdn": [{"provider": "yandex", "edge": "e.example.org", "origin": "example.org"}]}, "domain must differ"),
+            (transit_base | {"reality_local_target_port": 8444}, "assigned to TCP REALITY and REALITY local target"),
+            ({"domain": "example.org", "email": "t@example.org", "reality_local_target_port": 9443}, "requires reality_sni_mode: local"),
+        )
+        for raw, error in cases:
+            payload = raw if "email" in raw else (self.base | raw)
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, error):
+                validate_config(payload)

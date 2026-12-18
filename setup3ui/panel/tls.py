@@ -57,7 +57,6 @@ def configure_panel_tls(
     tls_at_panel: bool = True,
     restore_paths: tuple[str, str] | None = None,
     staged_database: Path | None = None,
-    subscription_enabled: bool | None = True,
 ) -> tuple[str, str, Path | None]:
     """Set panel and subscription HTTPS on disk and return the public URLs."""
     if os.geteuid() != 0:
@@ -87,8 +86,6 @@ def configure_panel_tls(
         "subCertFile": chain,
         "subKeyFile": key,
     }
-    if subscription_enabled is not None and restore_paths is None:
-        settings["subEnable"] = str(subscription_enabled).lower()
     if fresh or restore_paths or not tls_at_panel:
         settings.update(webListen=listen, subListen=listen)
     backup = None

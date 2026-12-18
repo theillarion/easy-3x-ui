@@ -10,8 +10,10 @@ from typing import Any
 from setup3ui.config import (
     DEFAULTS,
     NFTGUARD_DEFAULTS,
+    REALITY_SNI_MODES,
     ROLES,
     _hostname,
+    is_local_reality,
     merge_config,
     nftguard_allowlist,
     role_defaults,
@@ -21,7 +23,9 @@ from setup3ui.config import (
     validate_email,
     xhttp_path,
 )
-from setup3ui.host.reality import blocked_names, primary_subnet, probe, report_probes, scan
+from setup3ui.host.reality import (
+    blocked_names, check_external_target_loop, primary_subnet, probe, report_probes, scan,
+)
 from setup3ui.install_draft import Draft
 from setup3ui.terminal import ScanDisplay, Terminal
 
@@ -234,6 +238,20 @@ def _verify_manual(questions: Questions, name: str, target: str) -> list[str]:
     return passed
 
 
+def ask_transit_reality_mode(
+    domain: str, default: str = "local", *, questions: Questions | None = None,
+) -> str:
+    """Ask whether transit REALITY uses its own domain or an external SNI."""
+    questions = questions or Questions()
+    questions.section("REALITY SNI")
+    return questions.value(
+        "reality_sni_mode",
+        f"REALITY SNI mode for {domain} (local or external)",
+        default,
+        lambda value: _choice(value, REALITY_SNI_MODES, "Choose local or external."),
+    )
+
+
 def ask_reality_sni(config: Mapping[str, Any], *, questions: Questions | None = None) -> dict[str, Any]:
     """Choose an SNI and its corresponding REALITY target in the terminal."""
     questions = questions or Questions()
@@ -242,7 +260,8 @@ def ask_reality_sni(config: Mapping[str, Any], *, questions: Questions | None = 
         name = _scan_automatically(config, questions)
         if name:
             return {"reality_sni": [name], "reality_target": f"{name}:443"}
-    original = config["reality_sni"][0]
+    has_external = "reality_sni" in config
+    original = config["reality_sni"][0] if has_external else "www.cloudflare.com"
     default = original
     excluded = blocked_names(config)
 
@@ -263,7 +282,13 @@ def ask_reality_sni(config: Mapping[str, Any], *, questions: Questions | None = 
                 break
             except ValueError as exc:
                 print(exc)
-        target = config.get("reality_target", f"{name}:443") if name == original else f"{name}:443"
+        target = config.get("reality_target", f"{name}:443") if has_external and name == original else f"{name}:443"
+        try:
+            check_external_target_loop(config | {"reality_sni_mode": "external"}, target)
+        except ValueError as exc:
+            print(exc)
+            default = name
+            continue
         if questions.result(f"{key}.probe", lambda: _verify_manual(questions, name, target)):
             return {"reality_sni": [name], "reality_target": target}
         if attempt == 0:
@@ -447,8 +472,18 @@ def ask_config(
     if role == "transit" and select_role:
         data["transit"] = dict(data.get("transit", {}))
         _ask_transit(questions, data["transit"])
+    if select_role and role == "transit" and https == "caddy" and data["reality"] and "domain" in data:
+        mode = ask_transit_reality_mode(
+            data["domain"], defaults.get("reality_sni_mode", "local"), questions=questions,
+        )
+        data["reality_sni_mode"] = mode
+        if mode == "local":
+            for field in ("reality_sni", "reality_target"):
+                data.pop(field, None)
+        else:
+            data.pop("reality_local_target_port", None)
     for field in ("reality_sni", "reality_target"):
-        if field in defaults:
+        if field in defaults and not is_local_reality(data):
             data[field] = defaults[field]
     if choose_sni and (data["reality"] or data["direct_xhttp"]):
         data = validate_config(data, pending_sni=True)

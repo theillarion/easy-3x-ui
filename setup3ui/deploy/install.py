@@ -12,7 +12,7 @@ from typing import Any
 from setup3ui import ASSETS
 from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
-from setup3ui.config import NFTGUARD_DEFAULTS
+from setup3ui.config import NFTGUARD_DEFAULTS, is_local_reality
 from setup3ui.deploy.caddy import prepare_caddy_image, render_caddy
 from setup3ui.deploy.compose import render_compose
 from setup3ui.deploy.managed import grant_installation_access
@@ -23,11 +23,19 @@ from setup3ui.host.dns import check_dns
 from setup3ui.host.docker import docker, prepare_docker
 from setup3ui.host.files import atomic_write, check_root_owned_directory
 from setup3ui.host.preflight import check_host
+from setup3ui.host.reality import check_external_target_loop
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.bootstrap import credentials, initialize_database
+from setup3ui.panel.clients import has_exit_client, prepare_exit_client
 from setup3ui.panel.discovery import discover_panels, show_panels
-from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
+from setup3ui.panel.health import (
+    database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
+)
 from setup3ui.panel.inbounds import create_inbounds, default_reality_tag
+from setup3ui.panel.inbounds import write_host
+from setup3ui.panel.managed_inbounds import panel_host_changes
+from setup3ui.panel.nodes import apply_nodes, check_node_files, prepare_nodes
+from setup3ui.panel.restore import settings
 from setup3ui.panel.roles import load_role_inputs
 from setup3ui.panel.tls import _backup_database, configure_panel_tls
 from setup3ui.terminal import Terminal
@@ -56,6 +64,7 @@ def fresh_install_directory(path: Path) -> Path:
 
 def _verify_endpoints(
     config: Mapping[str, Any], panel_url: str, sub_url: str, *, subscription_enabled: bool,
+    www_dir: Path | None = None,
 ) -> None:
     use_caddy = config["https"] == "caddy"
     verify_https(
@@ -71,6 +80,10 @@ def _verify_endpoints(
         )
     else:
         verify_subscriptions_disabled(config["subscription_port"])
+    if is_local_reality(config):
+        verify_local_reality_target(config["domain"], config["reality_local_target_port"], www_dir)
+    elif use_caddy and config.get("role") == "transit" and "domain" in config:
+        verify_https(config["domain"], 443, "/", {200})
 
 
 def install(
@@ -93,17 +106,19 @@ def install(
         raise ValueError("Run install with sudo.")
     use_caddy = config["https"] == "caddy"
     role = config.get("role", "none")
-    inputs = load_role_inputs(config) if source is None and role != "none" else None
+    inputs = load_role_inputs(config) if source is None else None
+    apply_role = inputs is not None and (role != "none" or bool(inputs.xui_settings))
     directory = fresh_install_directory(Path(config["install_dir"]).resolve())
     existing = [panel for panel in discover_panels() if panel["running"]]
     if existing:
         show_panels(existing)
         raise ValueError("An existing panel is running. Use discover to find its database before moving it.")
     if source:
-        from setup3ui.panel.restore import backup_file, panel_paths, settings, stage_database
+        from setup3ui.panel.restore import backup_file, panel_paths, stage_database
 
         source = backup_file(source)
     else:
+        check_node_files(config)
         if interactive and os.isatty(0) and any(config.get(key) is None for key in ("admin_username", "admin_password")):
             stage("Panel credentials")
         username, password = credentials(config, interactive=interactive)
@@ -113,7 +128,11 @@ def install(
     check_host(ports)
     domains = [config["panel_domain"], config["subscription_domain"]]
     domains.extend(item["origin"] for item in config["cdn"])
+    if use_caddy and role == "transit" and "domain" in config:
+        domains.append(config["domain"])
     check_dns(domains)
+    if not is_local_reality(config) and (config["reality"] or config["direct_xhttp"]):
+        check_external_target_loop(config)
     registered = docker("ps", "-aq", "--filter", "label=com.docker.compose.project=3x-ui", capture=True)
     if registered.stdout.strip():
         raise ValueError("A Docker Compose project named 3x-ui already exists.")
@@ -155,7 +174,7 @@ def install(
         token = ""
         restore_paths = None
         database = directory / "db" / "x-ui.db"
-        subscription_enabled = config.get("subscription_enabled", True)
+        subscription_enabled = True
         if source:
             stage("Restore panel database")
             stage_database(source, database)
@@ -196,7 +215,6 @@ def install(
             tls_at_panel=not use_caddy,
             restore_paths=restore_paths,
             staged_database=database if source else None,
-            subscription_enabled=subscription_enabled,
         )
         saved = {key: value for key, value in config.items() if key not in {"admin_username", "admin_password"}}
         if source is None:
@@ -214,9 +232,11 @@ def install(
             stage("Verify nftguard")
             wait_ready(directory)
         stage("Verify HTTPS")
-        _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+        _verify_endpoints(
+            config, panel_url, sub_url, subscription_enabled=subscription_enabled, www_dir=directory / "www",
+        )
         has_inbounds = config["reality"] or config["direct_xhttp"] or config["cdn"]
-        if source is None and (inputs is not None or has_inbounds):
+        if source is None and (apply_role or has_inbounds):
             api = PanelAPI(panel, 443 if use_caddy else config["panel_port"], "/" + panel_url.split("/", 3)[3])
             api.login(username, password)
             if role == "transit" and inputs is not None:
@@ -229,14 +249,25 @@ def install(
                 except TransitActivationTimeout as exc:
                     activation_error = exc
                     role_update = exc.pending
-                _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+                subscription_enabled = database_subscription_enabled(settings(database))
+                _verify_endpoints(
+                    config, panel_url, sub_url, subscription_enabled=subscription_enabled, www_dir=directory / "www",
+                )
                 finish_role(directory, config, role_update)
-            elif inputs is not None:
-                stage("Apply role settings")
+            elif apply_role and inputs is not None:
+                stage("Apply 3x-ui settings")
                 role_update = prepare_role(directory, config, inputs, api, fresh=True)
                 write_role(directory, api, role_update)
-                _verify_endpoints(config, panel_url, sub_url, subscription_enabled=subscription_enabled)
+                subscription_enabled = database_subscription_enabled(settings(database))
+                _verify_endpoints(
+                    config, panel_url, sub_url, subscription_enabled=subscription_enabled, www_dir=directory / "www",
+                )
                 finish_role(directory, config, role_update)
+            if config.get("panel_nodes"):
+                stage("Register panel nodes")
+                apply_nodes(api, prepare_nodes(api, config["panel_nodes"]))
+                for host in panel_host_changes(api, config):
+                    write_host(api, host)
             if has_inbounds and role != "transit":
                 stage("Create inbounds")
                 _backup_database(database, directory)
@@ -245,6 +276,9 @@ def install(
         with (directory / "logs" / "setup.log").open("a", encoding="utf-8") as log:
             log.write("Installed 3x-ui and verified HTTPS from this server.\n")
         grant_installation_access(directory, config.get("docker_user"))
+        if source is None and has_exit_client(config):
+            stage("Provision exit client")
+            prepare_exit_client(api, directory, saved).apply(api)
         if not use_caddy:
             install_renewal_timer(directory, panel)
     except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:

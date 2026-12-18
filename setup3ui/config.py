@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 import sys
@@ -21,7 +22,6 @@ DEFAULTS = {
     "install_dir": "/opt/3x-ui",
     "panel_port": 2053,
     "subscription_port": 2096,
-    "subscription_enabled": True,
     "reality": False,
     "direct_xhttp": False,
     "reality_port": 443,
@@ -38,8 +38,9 @@ NFTGUARD_DEFAULTS = {
 }
 OPTIONAL_FIELDS = {
     "role",
-    "panel",
+    "xui_settings_file",
     "transit",
+    "exit_client",
     "routing_file",
     "dns_file",
     "nftguard",
@@ -52,15 +53,23 @@ OPTIONAL_FIELDS = {
     "cdn",
     "admin_username",
     "admin_password",
+    "reality_sni_mode",
+    "reality_local_target_port",
     "reality_sni",
     "reality_address",
     "reality_target",
     "reality_tag",
     "direct_xhttp_tag",
     "inbound_templates",
+    "reality_remark",
+    "direct_xhttp_remark",
+    "direct_xhttp_address",
+    "subscription_hosts",
+    "panel_nodes",
 }
 ROLES = ("none", "panel", "transit", "exit")
-PANEL_FIELDS = {"sub_json_enable", "sub_json_routing_rules", "sub_json_dns"}
+REALITY_SNI_MODES = ("local", "external")
+DEFAULT_LOCAL_TARGET_PORT = 9443
 TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files"}
 INBOUND_TEMPLATES = {"reality", "direct_xhttp", "selectel", "yandex"}
 CDN_FIELDS = {"provider", "edge", "path", "port", "remark", "origin", "tag"}
@@ -106,11 +115,22 @@ def _load_yaml(path: Path) -> object:
         raise ValueError(f"Invalid YAML{location}.") from None
 
 
+def read_config_yaml(path: Path) -> object:
+    """Load installer YAML and resolve paths relative to their declaration."""
+    raw = _load_yaml(path)
+    if isinstance(raw, dict) and "xui_settings_file" in raw:
+        value = raw["xui_settings_file"]
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError(f"{path}: xui_settings_file must be a non-empty path.")
+        raw["xui_settings_file"] = os.path.abspath(path.parent / value)
+    return raw
+
+
 def read_config(
     path: Path, force: bool, *, installed: bool = False, restoring: bool = False,
 ) -> dict[str, Any]:
     """Load setup YAML and preserve the service selection of older installations."""
-    raw = _load_yaml(path)
+    raw = read_config_yaml(path)
     if installed and isinstance(raw, dict):
         raw.setdefault("nftguard", {"enabled": False})
     return validate_config(raw, force, restoring=installed or restoring)
@@ -144,12 +164,13 @@ def role_profile(role: str, root: Path) -> dict[str, Any]:
 def role_defaults(role: str, directory: Path) -> dict[str, Any]:
     """Load profile values while leaving inherited asset references implicit."""
     profile = role_profile(role, role_asset_root(directory))
-    defaults = {key: value for key, value in profile.items() if key not in {"routing_file", "dns_file"}}
-    if isinstance(defaults.get("panel"), dict):
-        defaults["panel"] = {
-            key: value for key, value in defaults["panel"].items() if key != "sub_json_routing_rules"
-        }
-    return defaults
+    if role in {"transit", "exit"}:
+        bundled = role_profile(role, ASSETS)
+        fields = ["reality_remark", "direct_xhttp_remark"]
+        if role == "exit":
+            fields.append("exit_client")
+        profile = {key: bundled[key] for key in fields} | profile
+    return {key: value for key, value in profile.items() if key not in {"routing_file", "dns_file"}}
 
 
 def validate_config(
@@ -177,14 +198,16 @@ def validate_config(
     if "docker_user" in config:
         user = config["docker_user"]
         validate_docker_user(user)
-    for field in AUTH_FIELDS | {"reality_tag", "direct_xhttp_tag"}:
+    for field in AUTH_FIELDS | {"reality_tag", "direct_xhttp_tag", "reality_remark", "direct_xhttp_remark"}:
         if field in config:
             value = config[field]
             if not isinstance(value, str) or not value.strip() or any(c in value for c in "\0\r\n"):
                 raise ValueError(f"{field} must be a non-empty string.")
-    for field in ("reality", "direct_xhttp", "subscription_enabled"):
+    for field in ("reality", "direct_xhttp"):
         if type(config[field]) is not bool:
             raise ValueError(f"{field} must be true or false.")
+    if "xui_settings_file" in config:
+        _absolute_file(config["xui_settings_file"], "xui_settings_file")
     if "inbound_templates" in config:
         templates = config["inbound_templates"]
         if not isinstance(templates, dict):
@@ -196,6 +219,7 @@ def validate_config(
         config["inbound_templates"] = templates
     if "domain" in config:
         domain = _hostname(config["domain"], "domain")
+        config["domain"] = domain
         config.setdefault("panel_domain", f"master.{domain}")
         config.setdefault("subscription_domain", f"gateway.{domain}")
         config.setdefault("origin_domain", f"node.{domain}")
@@ -210,31 +234,115 @@ def validate_config(
         raise ValueError("CDN backends require Caddy.")
     config["cdn"] = _read_cdns(config, force)
     _validate_role(config, force, restoring=restoring or backup is not None)
-    _validate_sni_options(config)
-    names = config.get("reality_sni", ["www.cloudflare.com"])
-    if not isinstance(names, list) or not names:
-        raise ValueError("reality_sni must be a non-empty list of domain names.")
-    sni_names = list(dict.fromkeys(_hostname(name, "reality_sni") for name in names))
-    config["reality_sni"] = sni_names
-    if not pending_sni and config.get("reality_sni_auto") is not True and config["https"] == "caddy" and config["reality"]:
-        web_names = {config["panel_domain"], config["subscription_domain"]}
-        web_names.update(backend["origin"] for backend in config["cdn"])
-        if web_names.intersection(sni_names):
-            raise ValueError("REALITY SNI names must differ from the Caddy site names.")
+    _validate_reality_sni_mode(config, explicit, restoring=restoring or backup is not None)
+    if not is_local_reality(config):
+        _validate_sni_options(config)
+        names = config.get("reality_sni", ["www.cloudflare.com"])
+        if not isinstance(names, list) or not names:
+            raise ValueError("reality_sni must be a non-empty list of domain names.")
+        sni_names = list(dict.fromkeys(_hostname(name, "reality_sni") for name in names))
+        config["reality_sni"] = sni_names
+        if not pending_sni and config.get("reality_sni_auto") is not True and config["https"] == "caddy" and config["reality"]:
+            web_names = {config["panel_domain"], config["subscription_domain"]}
+            web_names.update(backend["origin"] for backend in config["cdn"])
+            if role == "transit" and "domain" in config:
+                web_names.add(config["domain"])
+            if web_names.intersection(sni_names):
+                raise ValueError("REALITY SNI names must differ from the Caddy site names.")
+        if "reality_target" in config:
+            target = config["reality_target"]
+            if not isinstance(target, str) or ":" not in target:
+                raise ValueError("reality_target must be a domain and port.")
+            host, _, port = target.rpartition(":")
+            if not port.isdecimal() or not 1 <= int(port) <= 65535:
+                raise ValueError("reality_target must use a valid port.")
+            config["reality_target"] = f"{_hostname(host, 'reality_target')}:{port}"
     path = config["direct_xhttp_path"]
     config["direct_xhttp_path"] = xhttp_path(path, "direct_xhttp_path", allow_root=True)
-    if "reality_target" in config:
-        target = config["reality_target"]
-        if not isinstance(target, str) or ":" not in target:
-            raise ValueError("reality_target must be a domain and port.")
-        host, _, port = target.rpartition(":")
-        if not port.isdecimal() or not 1 <= int(port) <= 65535:
-            raise ValueError("reality_target must use a valid port.")
-        config["reality_target"] = f"{_hostname(host, 'reality_target')}:{port}"
     if config["reality"] and config["https"] == "caddy":
         config["reality_address"] = _hostname(config.get("reality_address", config.get("domain")), "reality_address")
+    if config["direct_xhttp"] or "direct_xhttp_address" in config:
+        address = config.get("direct_xhttp_address", config.get("reality_address") or config.get("domain"))
+        config["direct_xhttp_address"] = _hostname(address or config["panel_domain"], "direct_xhttp_address")
+    if "subscription_hosts" in config:
+        config["subscription_hosts"] = _subscription_hosts(config, force)
+    if "panel_nodes" in config:
+        config["panel_nodes"] = _panel_nodes(config, force)
     port_plan(config)
     return config
+
+
+def is_local_reality(config: Mapping[str, Any]) -> bool:
+    """Return whether transit uses its own domain as SNI and a local Caddy TLS target."""
+    return config.get("reality_sni_mode") == "local"
+
+
+def reality_sni_names(config: Mapping[str, Any]) -> list[str]:
+    """Return the effective REALITY serverNames list for the configured mode."""
+    if is_local_reality(config):
+        return [config["domain"]]
+    return list(config["reality_sni"])
+
+
+def reality_target_address(config: Mapping[str, Any]) -> str:
+    """Return the effective REALITY target host:port for the configured mode."""
+    if is_local_reality(config):
+        return f"127.0.0.1:{config['reality_local_target_port']}"
+    names = config["reality_sni"]
+    return config.get("reality_target", f"{names[0]}:443")
+
+
+def _validate_reality_sni_mode(
+    config: dict[str, Any], explicit: Mapping[str, Any], *, restoring: bool,
+) -> None:
+    role = config["role"]
+    if role == "transit" and config["https"] == "caddy" and "domain" in config:
+        reserved = {
+            config["panel_domain"], config["subscription_domain"],
+            *(backend["origin"] for backend in config["cdn"]),
+        }
+        if config["domain"] in reserved:
+            raise ValueError(
+                "domain must differ from panel_domain, subscription_domain, and CDN origin domains on transit with Caddy."
+            )
+    supports_local = role == "transit" and config["https"] == "caddy" and config["reality"]
+    external_explicit = bool(({"reality_sni", "reality_target"} | SNI_RUN_FIELDS) & explicit.keys())
+    if "reality_sni_mode" in explicit:
+        mode = explicit["reality_sni_mode"]
+        if mode not in REALITY_SNI_MODES:
+            raise ValueError("reality_sni_mode must be local or external.")
+        if mode == "local":
+            if not supports_local:
+                raise ValueError("reality_sni_mode: local requires role: transit with https: caddy and reality: true.")
+            if "domain" not in config:
+                raise ValueError("reality_sni_mode: local requires domain.")
+            if external_explicit:
+                raise ValueError(
+                    "Remove reality_sni, reality_target, and SNI scan options when reality_sni_mode is local."
+                )
+            config.setdefault("reality_local_target_port", DEFAULT_LOCAL_TARGET_PORT)
+            config.pop("reality_sni", None)
+            config.pop("reality_target", None)
+            return
+        if "reality_local_target_port" in explicit:
+            raise ValueError("reality_local_target_port requires reality_sni_mode: local.")
+        config.pop("reality_local_target_port", None)
+        return
+
+    if role != "transit" or not supports_local or restoring or external_explicit:
+        if "reality_local_target_port" in explicit:
+            raise ValueError("reality_local_target_port requires reality_sni_mode: local.")
+        config.pop("reality_local_target_port", None)
+        if role == "transit" and supports_local:
+            config["reality_sni_mode"] = "external"
+        else:
+            config.pop("reality_sni_mode", None)
+        return
+
+    config["reality_sni_mode"] = "local"
+    if "domain" not in config:
+        raise ValueError("reality_sni_mode: local requires domain.")
+    config.setdefault("reality_local_target_port", DEFAULT_LOCAL_TARGET_PORT)
 
 
 def _absolute_file(value: object, field: str) -> None:
@@ -250,26 +358,19 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> N
             if role not in ("transit", "exit"):
                 raise ValueError(f"{field} requires the transit or exit role.")
             _absolute_file(config[field], field)
-    for field, allowed in (("panel", PANEL_FIELDS), ("transit", TRANSIT_FIELDS)):
-        if field == role:
-            block = config.setdefault(field, {})
-            if not isinstance(block, dict):
-                raise ValueError(f"{field} must be a mapping.")
-            config[field] = _clean_fields(block, allowed, field, force)
-        elif field in config:
-            raise ValueError(f"{field} settings require the {field} role.")
-    if role == "panel":
-        if has_inbounds:
-            raise ValueError("The panel role does not support client transports.")
-        panel = config["panel"]
-        if type(panel.setdefault("sub_json_enable", True)) is not bool:
-            raise ValueError("panel.sub_json_enable must be true or false.")
-        if "sub_json_routing_rules" in panel:
-            _absolute_file(panel["sub_json_routing_rules"], "panel.sub_json_routing_rules")
-        dns = panel.setdefault("sub_json_dns", "")
-        if not isinstance(dns, str):
-            raise ValueError("panel.sub_json_dns must be a string containing a JSON object or an empty string.")
-    elif role == "transit":
+    if "transit" in config and role != "transit":
+        raise ValueError("transit settings require the transit role.")
+    if "exit_client" in config:
+        if role != "exit":
+            raise ValueError("exit_client requires the exit role.")
+        config["exit_client"] = _exit_client(config["exit_client"], force)
+    if role == "panel" and has_inbounds:
+        raise ValueError("The panel role does not support client transports.")
+    if role == "transit":
+        block = config.get("transit", {})
+        if not isinstance(block, dict):
+            raise ValueError("transit must be a mapping.")
+        config["transit"] = _clean_fields(block, TRANSIT_FIELDS, "transit", force)
         if not has_inbounds:
             raise ValueError("The transit role requires at least one client transport.")
         transit = config["transit"]
@@ -282,6 +383,39 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool) -> N
             _absolute_file(path, "transit.outbound_files")
         if not files and not (transit["allow_pending_exits"] or restoring):
             raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
+
+
+def _exit_client(raw: object, force: bool) -> dict[str, Any] | bool:
+    from setup3ui.panel.clients import CLIENT_NAME, FLOW_CHOICES, VISION, validate_selection
+
+    if raw is False:
+        return False
+    fields = {"name", "inbounds", "flow", "export_inbound", "export_outbound"}
+    if not isinstance(raw, dict):
+        raise ValueError("exit_client must be a mapping or false.")
+    options = _clean_fields(raw, fields, "exit_client", force)
+    if options.setdefault("flow", VISION) not in FLOW_CHOICES:
+        raise ValueError("exit_client.flow must be xtls-rprx-vision or none.")
+    if not isinstance(name := options.get("name"), str) or not CLIENT_NAME.fullmatch(name):
+        raise ValueError("exit_client.name must be a valid VLESS client name.")
+    tags = options.get("inbounds")
+    if tags == "all":
+        tags = ["all"]
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError("exit_client.inbounds must be all or a list of tags.")
+    try:
+        validate_selection(tags)
+    except ValueError as exc:
+        raise ValueError(f"exit_client.inbounds: {exc}") from exc
+    export = options.get("export_inbound")
+    if not isinstance(export, str) or not export.strip() or any(char in export for char in "\0\r\n"):
+        raise ValueError("exit_client.export_inbound must be auto or an inbound tag.")
+    if "all" not in tags and export != "auto" and export not in tags:
+        raise ValueError("exit_client.export_inbound must be included in exit_client.inbounds.")
+    filename = options.get("export_outbound")
+    if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.json", filename):
+        raise ValueError("exit_client.export_outbound must be a JSON filename within outbounds/.")
+    return options | {"inbounds": tags}
 
 
 def nftguard_allowlist(value: object, version: int) -> str:
@@ -422,6 +556,54 @@ def xhttp_path(value: object, field: str, *, allow_root: bool = False) -> str:
     return value
 
 
+def _panel_nodes(config: Mapping[str, Any], force: bool) -> list[dict[str, Any]]:
+    from setup3ui.panel.nodes import node_options
+
+    raw = config["panel_nodes"]
+    if config["role"] != "panel" or not isinstance(raw, list):
+        raise ValueError("panel_nodes must be a list and requires the panel role.")
+    nodes = []
+    names = set()
+    urls = set()
+    fields = {"name", "url", "token_file", "inbounds", "allow_private_address"}
+    for index, value in enumerate(raw):
+        label = f"panel_nodes[{index}]"
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be a mapping.")
+        node = node_options(_clean_fields(value, fields, label, force), label)
+        name, url = node["name"].casefold(), node["url"]
+        if name in names or url in urls:
+            raise ValueError(f"{label} must have a unique node name and URL.")
+        names.add(name)
+        urls.add(url)
+        nodes.append(node)
+    return nodes
+
+
+def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str, Any]]:
+    raw = config["subscription_hosts"]
+    if config["role"] != "panel" or not isinstance(raw, list):
+        raise ValueError("subscription_hosts must be a list and requires the panel role.")
+    hosts = []
+    identities = set()
+    for index, value in enumerate(raw):
+        label = f"subscription_hosts[{index}]"
+        if not isinstance(value, dict):
+            raise ValueError(f"{label} must be a mapping.")
+        item = _clean_fields(value, {"node", "address", "tcp_port", "xhttp_port", "tcp_inbound_port"}, label, force)
+        node = item.get("node")
+        if not isinstance(node, str) or not node.strip() or node in identities:
+            raise ValueError(f"{label}.node must be a unique, non-empty node name.")
+        identities.add(node)
+        item["address"] = _hostname(item.get("address"), f"{label}.address")
+        for key, default in (("tcp_port", 443), ("tcp_inbound_port", 8444), ("xhttp_port", 8443)):
+            port = item.setdefault(key, default)
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError(f"{label}.{key} must be a port between 1 and 65535.")
+        hosts.append(item)
+    return hosts
+
+
 def _read_cdns(config: Mapping[str, Any], force: bool) -> list[dict[str, Any]]:
     cdns: list[dict[str, Any]] = []
     for i, source in enumerate(config["cdn"]):
@@ -457,6 +639,8 @@ def port_plan(config: Mapping[str, Any]) -> dict[str, int]:
         ports["Caddy HTTPS"] = 443
     if config["reality"]:
         ports["TCP REALITY"] = config["reality_backend_port" if caddy else "reality_port"]
+    if is_local_reality(config):
+        ports["REALITY local target"] = config["reality_local_target_port"]
     if config["direct_xhttp"]:
         ports["Direct XHTTP REALITY"] = config["direct_xhttp_port"]
     ports.update({f"CDN {i + 1} backend": cdn["port"] for i, cdn in enumerate(config["cdn"])})

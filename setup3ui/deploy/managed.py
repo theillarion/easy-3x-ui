@@ -34,10 +34,16 @@ def operation_lock() -> Iterator[None]:
         yield
 
 
-def managed_directory(directory: Path) -> Path:
+def managed_directory(directory: Path, *, allow_country_cache_only: bool = False) -> Path:
     """Locate the project files before operating on the installation."""
     if os.geteuid() != 0:
         raise ValueError("Run this command with sudo.")
+    if allow_country_cache_only and directory.is_dir() and not directory.is_symlink():
+        from setup3ui.host.geo import COUNTRY_CACHE
+
+        if list(directory.iterdir()) == [directory / COUNTRY_CACHE]:
+            check_root_owned_directory(directory.resolve())
+            return directory.resolve()
     directory = directory.resolve()
     if not all((directory / item).is_file() for item in ("config.yml", "compose.yml", "db/x-ui.db")):
         raise ValueError(f"No managed installation at {directory}.")

@@ -2,19 +2,23 @@
 
 import csv
 import hashlib
+import ipaddress
 import json
 import platform
 import re
+import socket
 import subprocess
 import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from ipaddress import IPv4Interface, IPv4Network
+from ipaddress import IPv4Interface, IPv4Network, ip_address
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple, Protocol
 
-from setup3ui.config import DOMAIN, SNI_RUN_FIELDS, scanner_subnet, validate_config
+from setup3ui.config import (
+    DOMAIN, SNI_RUN_FIELDS, is_local_reality, reality_target_address, scanner_subnet, validate_config,
+)
 
 SNI_CHOICES = (
     "www.cloudflare.com",
@@ -127,10 +131,79 @@ def blocked_names(config: Mapping[str, Any]) -> set[str]:
     """Return Caddy site names that cannot also route TCP REALITY."""
     if config["https"] != "caddy" or not config["reality"]:
         return set()
-    return {
+    names = {
         config["panel_domain"], config["subscription_domain"],
         *(item["origin"] for item in config["cdn"]),
     }
+    if config.get("role") == "transit" and "domain" in config:
+        names.add(config["domain"])
+    return names
+
+
+def _host_addresses() -> set[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    addresses: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    try:
+        output = subprocess.run(
+            ["ip", "-j", "address", "show"], capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+        for interface in json.loads(output):
+            for item in interface.get("addr_info", []):
+                addresses.add(ip_address(item["local"].split("%", 1)[0]))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        pass
+    return addresses
+
+
+def check_external_target_loop(
+    config: Mapping[str, Any], target: str | None = None, *, require_resolution: bool = False,
+) -> None:
+    """Reject external REALITY targets that resolve back to this node's REALITY listeners."""
+    if is_local_reality(config) or not (config["reality"] or config["direct_xhttp"]):
+        return
+    effective = target or reality_target_address(config)
+    host, _, port_str = effective.rpartition(":")
+    port = int(port_str)
+    reality_ports = set()
+    if config["reality"]:
+        if config["https"] == "caddy":
+            reality_ports.update((443, config["reality_backend_port"]))
+        else:
+            reality_ports.add(config["reality_port"])
+    if config["direct_xhttp"]:
+        reality_ports.add(config["direct_xhttp_port"])
+    if port not in reality_ports:
+        return
+    own_names = {
+        str(config[key]).lower()
+        for key in ("domain", "panel_domain", "subscription_domain", "reality_address", "direct_xhttp_address")
+        if config.get(key)
+    }
+    own_names.update(item["origin"].lower() for item in config.get("cdn", ()))
+    if host.lower() in own_names:
+        raise ValueError(f"reality_target {host}:{port} points to this node's REALITY listener on port {port}.")
+    local_ips = _host_addresses()
+    for name in own_names:
+        try:
+            for row in socket.getaddrinfo(name, None, type=socket.SOCK_STREAM):
+                local_ips.add(ip_address(row[4][0].split("%", 1)[0]))
+        except socket.gaierror:
+            continue
+    try:
+        rows = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_CANONNAME)
+    except socket.gaierror as exc:
+        if require_resolution:
+            raise ValueError(f"Could not resolve reality_target {host}:{port}.") from exc
+        return
+    if rows and rows[0][3]:
+        canon = rows[0][3].rstrip(".").lower()
+        if canon in own_names:
+            raise ValueError(f"reality_target {host}:{port} resolves via CNAME ({canon}) to this node on port {port}.")
+    for row in rows:
+        addr = ip_address(row[4][0].split("%", 1)[0])
+        if addr.is_loopback or addr.is_unspecified or addr in local_ips:
+            raise ValueError(
+                f"reality_target {host}:{port} resolves to this server ({addr}) on REALITY port {port}."
+            )
 
 
 def _ip_json(*args: str) -> list[dict[str, Any]]:
@@ -277,6 +350,7 @@ def resolve_sni(config: dict[str, Any]) -> dict[str, Any]:
     if not config["reality_sni_auto"]:
         names = config["reality_sni"]
         target = config.get("reality_target", f"{names[0]}:443")
+        check_external_target_loop(config, target, require_resolution=True)
         if len(report_probes(probe(name, target) for name in names)) != len(names):
             raise ValueError("A configured REALITY SNI failed its TLS check.")
         resolved["reality_target"] = target
@@ -290,18 +364,30 @@ def resolve_sni(config: dict[str, Any]) -> dict[str, Any]:
     except (OSError, ValueError) as exc:
         print(f"REALITY scan failed: {exc}")
         names = []
-    if names:
-        name = names[0]
-    else:
+    selected = None
+    for candidate in names:
+        try:
+            check_external_target_loop(config, f"{candidate}:443")
+        except ValueError:
+            continue
+        selected = candidate
+        break
+    if selected is None:
         print("No suitable candidate. Checking fallback names from reality_sni.")
         excluded = blocked_names(config)
-        for name in config["reality_sni"]:
-            if name in excluded:
-                print(f"{name}: conflicts with a Caddy site name.")
+        for candidate in config["reality_sni"]:
+            if candidate in excluded:
+                print(f"{candidate}: conflicts with a Caddy site name.")
                 continue
-            if report_probes([probe(name, f"{name}:443")]):
+            try:
+                check_external_target_loop(config, f"{candidate}:443")
+            except ValueError as exc:
+                print(f"{candidate}: {exc}")
+                continue
+            if report_probes([probe(candidate, f"{candidate}:443")]):
+                selected = candidate
                 break
         else:
             raise ValueError("No fallback REALITY SNI in reality_sni passed the checks.")
-    resolved.update(reality_sni=[name], reality_target=f"{name}:443")
+    resolved.update(reality_sni=[selected], reality_target=f"{selected}:443")
     return validate_config(resolved)

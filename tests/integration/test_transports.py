@@ -14,7 +14,6 @@ from pathlib import Path
 from textwrap import dedent
 from unittest import TestCase
 from unittest.mock import patch
-from uuid import uuid4
 
 import yaml
 
@@ -26,6 +25,7 @@ from setup3ui.diagnostics.connections import _probe
 from setup3ui.panel import inbounds as xray_inbounds
 from setup3ui.panel import tls as panel_tls
 from setup3ui.panel.api import PanelAPI
+from setup3ui.panel.clients import prepare_client
 
 
 def free_port() -> int:
@@ -239,6 +239,10 @@ class TransportTests(TestCase):
                     self.assertEqual(direct["remark"], "Custom XHTTP fixture")
                     tcp = next(item for item in inbounds if item["port"] == 8444)
                     reality_tags = {direct["tag"], tcp["tag"]}
+                    self.assertEqual(reality_tags, {"in-8443-xhttp", "in-8444-tcp"})
+                    host, = api.call(f"panel/api/hosts/byInbound/{direct['id']}")
+                    self.assertEqual(host["remark"], "example")
+                    self.assertEqual(json.loads(host["muxParams"]), {"enabled": False})
                     for inbound in (direct, tcp):
                         sniffing = inbound["sniffing"]
                         if isinstance(sniffing, str):
@@ -262,21 +266,18 @@ class TransportTests(TestCase):
                         for item in inbounds
                         if item["port"] in (8080, 8081)
                     }
-                    self.assertEqual(cdn_tags[8080], "cdn-selectel-443")
+                    self.assertEqual(cdn_tags[8080], "in-8080-xhttp-cdn-selectel")
                     self.assertEqual(cdn_tags[8081], "cdn-test-yandex")
-                    client = str(uuid4())
-                    api.call(
-                        "panel/api/clients/add",
-                        {
-                            "client": {
-                                "id": client,
-                                "email": "transports-fixture",
-                                "enable": True,
-                                "subId": "xtest",
-                            },
-                            "inboundIds": [item["id"] for item in inbounds],
-                        },
-                    )
+                    client_name = "transports-fixture"
+                    exports = {}
+                    for inbound in inbounds:
+                        exported = root / f"{inbound['tag']}.json"
+                        prepare_client(
+                            api, config, client_name, ["all"], export_path=exported, export_tag=inbound["tag"],
+                        ).apply(api)
+                        exports[inbound["id"]] = json.loads(exported.read_bytes())
+                    client, = api.call("panel/api/clients/list")
+                    self.assertEqual(set(client["inboundIds"]), {item["id"] for item in inbounds})
                     api.call("panel/api/server/restartXrayService", {})
                     docker(
                         "run",
@@ -301,33 +302,20 @@ class TransportTests(TestCase):
                         "routing": {"rules": []},
                     }
                     for index, item in enumerate(inbounds):
-                        settings = item["streamSettings"]
-                        stream = {"network": settings["network"]}
-                        if "xhttpSettings" in settings:
-                            stream["xhttpSettings"] = settings["xhttpSettings"].copy()
-                        if settings["security"] == "reality":
-                            stream["security"] = "reality"
-                            rs = settings["realitySettings"]
-                            stream["realitySettings"] = {
-                                "fingerprint": "chrome",
-                                "serverName": "reality.example.org",
-                                "password": rs["settings"]["publicKey"],
-                                "shortId": rs["shortIds"][0],
-                                "spiderX": "/",
-                            }
-                        else:
-                            stream["security"] = "tls"
+                        outbound = exports[item["id"]]
+                        server, = outbound["settings"]["vnext"]
+                        self.assertEqual(server["users"][0]["id"], client["uuid"])
+                        server["address"] = "127.0.0.1"
+                        stream = outbound["streamSettings"]
+                        if stream["security"] == "tls":
                             stream["xhttpSettings"]["host"] = "node.example.org"
-                            stream["tlsSettings"] = {
-                                "serverName": "node.example.org",
-                                "certificates": [
-                                    {
-                                        "usage": "verify",
-                                        "certificateFile": "/test-ca/caddy/pki/authorities/local/root.crt",
-                                    }
-                                ],
-                            }
-                        port = 8443 if item["port"] == 8443 else 443
+                            stream["tlsSettings"]["serverName"] = "node.example.org"
+                            stream["tlsSettings"]["certificates"] = [
+                                {
+                                    "usage": "verify",
+                                    "certificateFile": "/test-ca/caddy/pki/authorities/local/root.crt",
+                                },
+                            ]
                         label = str(item["port"])
                         client_config["inbounds"].append(
                             {
@@ -338,24 +326,7 @@ class TransportTests(TestCase):
                                 "settings": {"auth": "noauth"},
                             }
                         )
-                        client_config["outbounds"].append(
-                            {
-                                "tag": "output" + label,
-                                "protocol": "vless",
-                                "settings": {
-                                    "vnext": [
-                                        {
-                                            "address": "127.0.0.1",
-                                            "port": port,
-                                            "users": [
-                                                {"id": client, "encryption": "none"}
-                                            ],
-                                        }
-                                    ]
-                                },
-                                "streamSettings": stream,
-                            }
-                        )
+                        client_config["outbounds"].append(outbound | {"tag": "output" + label})
                         client_config["routing"]["rules"].append(
                             {
                                 "type": "field",

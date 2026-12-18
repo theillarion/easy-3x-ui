@@ -41,6 +41,15 @@ class LocalPanel:
             "subJsonRoutingRules": "",
             "subJsonDns": "",
             "subDomain": "gateway.example.org",
+            "subEncrypt": False,
+            "subJsonAutoDetect": False,
+            "subJsonUserAgentRegex": "",
+            "subUpdates": 12,
+            "subRateLimitEnable": False,
+            "subRateLimit": 10,
+            "subShowIdentityOnAllLinks": False,
+            "remarkTemplate": "",
+            "subProfileMode": "none",
             "subJsonPath": "/fixture-json/",
             "subJsonURI": "",
             "twoFactorEnable": True,
@@ -77,8 +86,9 @@ class LocalPanel:
             if self.write_error and self.fail_before_write:
                 raise self.write_error
             if endpoint == role_apply.SETTING_UPDATE:
-                self.values.update(body)
-                self.sync(**{key: value for key, value in body.items() if key not in {"twoFactorToken", "smtpPassword"}})
+                secrets = {"twoFactorToken", "smtpPassword"}
+                self.values.update({key: value for key, value in body.items() if key not in secrets})
+                self.sync(**body)
             else:
                 self.template = json.loads(body["xraySetting"])
                 self.sync(xrayTemplateConfig=body["xraySetting"], xrayOutboundTestUrl=body["outboundTestUrl"])
@@ -137,8 +147,13 @@ class RoleApplyTest(TestCase):
     def config(self, role: str, **overrides) -> dict:
         config = validate_config({
             "role": role, "domain": "example.org", "email": "ops@example.org", "install_dir": str(self.directory),
-        } | overrides)
+        } | ({"reality": False, "direct_xhttp": False} if role == "exit" else {}) | overrides)
         return config
+
+    def with_settings(self, config: dict, **settings) -> dict:
+        path = self.root / "xui-settings.yml"
+        path.write_text(yaml.safe_dump(settings), encoding="utf-8")
+        return config | {"xui_settings_file": str(path)}
 
     def save_config(self, config: dict) -> None:
         (self.directory / "config.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
@@ -175,9 +190,13 @@ class RoleApplyTest(TestCase):
         def call_panel(endpoint, body=None, **flags):
             if endpoint == transit.INBOUNDS:
                 return [{
-                    "tag": inbound_tag, "enable": True,
+                    "id": 1, "tag": inbound_tag, "enable": True, "port": 8444,
+                    "protocol": "vless", "remark": config["reality_remark"],
+                    "streamSettings": {"network": "tcp", "security": "reality"},
                     "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
                 }]
+            if endpoint == "panel/api/hosts/byInbound/1":
+                return [{"hosts": [config["reality_address"]], "port": 443, "remark": "example", "isDisabled": False}]
             if endpoint == transit.ROUTE_TEST:
                 return {"outboundTag": "blocked"}
             return original_call(endpoint, body, **flags)
@@ -313,7 +332,7 @@ class RoleApplyTest(TestCase):
         self.fresh(config)
         update = next(item[1] for item in self.api.calls if item[0] == role_apply.SETTING_UPDATE)
         self.assertTrue(update["twoFactorEnable"])
-        self.assertEqual(update["twoFactorToken"], "")
+        self.assertNotIn("twoFactorToken", update)
         self.assertEqual(update["subTitle"], "Existing profile title")
         self.assertNotIn("hasTwoFactorToken", update)
         self.assertEqual(settings(self.db)["twoFactorToken"], SECRET)
@@ -329,22 +348,58 @@ class RoleApplyTest(TestCase):
         )
         self.assertEqual(self.json_health.call_args.args[:2], ("gateway.example.org", 443))
         self.assertEqual(self.json_health.call_args.kwargs["header"], ("Cache-Control", "no-store"))
-        disabled = config | {"subscription_enabled": False}
+        disabled = self.with_settings(config, subEnable=False)
         reconfigure.apply_config(self.directory, config, disabled, {}, interactive=False)
         self.assertEqual(settings(self.db)["subEnable"], "false")
         self.assertEqual(self.json_health.call_count, 1)
         self.assertEqual(settings(self.db)["smtpPassword"], SECRET)
 
+    def test_role_free_rereads_settings_and_skips_a_no_op(self) -> None:
+        config = self.with_settings(self.config("none"), subTitle="First")
+        self.fresh(config)
+        self.assertEqual(settings(self.db)["subTitle"], "First")
+        self.api.calls.clear()
+        self.validator.reset_mock()
+        reconfigure.apply_config(self.directory, config, config, {}, interactive=False)
+        self.assertEqual([item[0] for item in self.api.calls], [role_apply.SETTING_READ])
+        self.validator.assert_not_called()
+        self.with_settings(config, subTitle="Second", smtpPassword="new-fixture-secret")
+        reconfigure.apply_config(self.directory, config, config, {}, interactive=False)
+        self.assertEqual(settings(self.db)["subTitle"], "Second")
+        self.assertEqual(settings(self.db)["smtpPassword"], "new-fixture-secret")
+        self.assertNotIn("new-fixture-secret", self.output.getvalue())
+        self.assertNotIn("smtpPassword", self.state_path.read_text())
+
+    def test_panel_rolls_back_if_settings_change_after_restart(self) -> None:
+        config = self.config("none")
+        self.save_config(config)
+        previous = settings(self.db)
+        desired = self.with_settings(config, subTitle="Updated")
+
+        def overwrite_after_restart(directory, *args, **kwargs):
+            if args == ("restart", "panel"):
+                self.api.sync(subTitle="Different")
+            return self.simulate_core(directory, *args, **kwargs)
+
+        self.validator.side_effect = overwrite_after_restart
+        with self.assertRaisesRegex(ValueError, "after restarting the panel: subTitle"):
+            reconfigure.apply_config(self.directory, config, desired, {}, interactive=False)
+        self.assertEqual(settings(self.db), previous)
+        self.assertFalse(self.state_path.exists())
+        self.assertIn("Previous installation restored", self.output.getvalue())
+
     def test_malformed_panel_routing_fields_stop_before_snapshot(self) -> None:
         routing = self.root / "client-routing.json"
-        config = self.config("panel", panel={"sub_json_routing_rules": str(routing)})
-        routing.write_text('{"DirectSites":["domain:old.example.org"],"Extension":{"accepted":true}}')
+        config = self.config("panel", xui_settings_file=str(routing))
+        routing.write_text(
+            'subJsonRoutingRules: {"DirectSites":["domain:old.example.org"],"Extension":{"accepted":true}}'
+        )
         self.fresh(config)
         initial = self.state_path.read_bytes()
         self.api.calls.clear()
         malformed = (
-            ("DirectSites", "domain:wrong.example.org", "array of strings"),
-            ("BlockIp", ["192.0.2.1", 2], "array of strings"),
+            ("DirectSites", "domain:wrong.example.org", "list of strings"),
+            ("BlockIp", ["192.0.2.1", 2], "list of strings"),
             ("DomainStrategy", True, "must be a string"),
             ("RouteOrder", ["block", "direct"], "must be a string"),
             ("DnsHosts", {"example.org": False}, "must map names to strings"),
@@ -352,7 +407,7 @@ class RoleApplyTest(TestCase):
         with patch.object(reconfigure, "backup_installation") as backup:
             for field, value, expected in malformed:
                 with self.subTest(field=field):
-                    routing.write_text(json.dumps({field: value}))
+                    routing.write_text(json.dumps({"subJsonRoutingRules": {field: value}}))
                     with self.assertRaisesRegex(ValueError, expected):
                         reconfigure.apply_config(self.directory, config, config, {}, interactive=False)
         self.assertEqual(self.api.calls, [])
@@ -398,7 +453,7 @@ class RoleApplyTest(TestCase):
         with patch.object(self.api, "call", side_effect=failed_setting):
             with self.assertRaisesRegex(PanelResponseUnavailable, "fixture readback unavailable"):
                 reconfigure.apply_config(
-                    self.directory, config, config | {"subscription_enabled": False}, {}, interactive=False,
+                    self.directory, config, self.with_settings(config, subEnable=False), {}, interactive=False,
                 )
         self.assertEqual(settings(self.db), old_db)
         self.assertEqual(self.state_path.read_bytes(), old_state)
@@ -411,7 +466,7 @@ class RoleApplyTest(TestCase):
         self.fresh(config)
         self.api.write_error = PanelResponseUnavailable("fixture request timeout")
         self.validator.reset_mock()
-        disabled = config | {"subscription_enabled": False}
+        disabled = self.with_settings(config, subEnable=False)
         reconfigure.apply_config(self.directory, config, disabled, {}, interactive=False)
         self.assertEqual(settings(self.db)["subEnable"], "false")
         self.assertEqual(

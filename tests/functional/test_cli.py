@@ -60,6 +60,22 @@ class CliTests(TestCase):
             timeout=30,
         )
 
+    def test_purge_after_old_uninstaller_left_country_cache(self) -> None:
+        directory = self.root / "installation"
+        directory.mkdir()
+        cache = directory / "inbound-country.json"
+        cache.write_text("{}")
+        other = directory / "user-file"
+        other.touch()
+        args = ("uninstall", "--purge-data", "--yes", "--install-dir", str(directory))
+        refused = self.run_cli(ROOT / "setup-3x-ui", *args)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertTrue(cache.exists())
+        other.unlink()
+        result = self.run_cli(ROOT / "setup-3x-ui", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(directory.exists())
+
     def test_validate_and_render_from_other_directory(self) -> None:
         result = self.run_cli(ROOT / "setup-3x-ui", "validate")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -69,6 +85,18 @@ class CliTests(TestCase):
         compose = yaml.safe_load(result.stdout)
         self.assertIn("certbot", compose["services"])
         self.assertEqual(compose["services"]["panel"]["network_mode"], "host")
+
+        self.config.write_text(yaml.safe_dump({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "transit": {"allow_pending_exits": True},
+        }), encoding="utf-8")
+        validated = self.run_cli(ROOT / "setup-3x-ui", "validate")
+        self.assertEqual(validated.returncode, 0, validated.stderr)
+        self.assertEqual(json.loads(validated.stdout)["ports"]["REALITY local target"], 9443)
+        caddy = self.run_cli(ROOT / "setup-3x-ui", "render-caddy")
+        self.assertEqual(caddy.returncode, 0, caddy.stderr)
+        self.assertIn("https://ru1.example.org:9443 {", caddy.stdout)
+        self.assertIn("@reality tls sni ru1.example.org", caddy.stdout)
 
     def test_role_render_is_read_only_and_masks_exit_credentials(self) -> None:
         destination = self.root / "uninstalled"

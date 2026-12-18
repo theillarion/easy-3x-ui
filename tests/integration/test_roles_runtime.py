@@ -1,4 +1,4 @@
-"""Apply roles against an isolated 3x-ui v3.11.0 and exercise its running services."""
+"""Apply roles against an isolated 3x-ui and exercise its running services."""
 
 import base64
 import hashlib
@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import chdir, closing, redirect_stderr, redirect_stdout
 from io import StringIO
+from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import TestCase
@@ -32,6 +33,7 @@ from setup3ui.deploy.role_apply import SETTING_READ, SETTING_UPDATE, XRAY_READ, 
 from setup3ui.host.docker import docker
 from setup3ui.panel.api import PanelAPI, _LoopbackHTTPS
 from setup3ui.panel.inbounds import configured_inbound_tags
+from setup3ui.panel.nodes import NODES
 from setup3ui.panel.restore import restore_panel, settings
 from setup3ui.panel import roles
 
@@ -65,6 +67,7 @@ class RuntimeRoleTests(TestCase):
             "prepare_docker", "check_host", "check_dns", "grant_installation_access", "install_renewal_timer",
         ):
             self.enterContext(patch.object(install, name))
+        self.enterContext(patch("setup3ui.panel.inbounds.country_flag", return_value="🇩🇰"))
         self.enterContext(patch.object(install, "discover_panels", return_value=[]))
         self.enterContext(patch.object(install, "issue_certificate", self.issue))
         self.enterContext(patch.object(reconfigure, "check_dns"))
@@ -80,6 +83,11 @@ class RuntimeRoleTests(TestCase):
         self.certs.mkdir(parents=True)
         (self.certs / "fullchain.pem").write_bytes(self.chain.read_bytes())
         (self.certs / "privkey.pem").write_bytes(self.key.read_bytes())
+
+    def xui_file(self, **values) -> str:
+        path = self.root / "xui-settings.yml"
+        path.write_text(yaml.safe_dump(values), encoding="utf-8")
+        return str(path)
 
     def install_role(self, role: str, **overrides) -> dict:
         panel_port, sub_port = free_port(), free_port()
@@ -189,13 +197,11 @@ class RuntimeRoleTests(TestCase):
         return [(rule.get("ruleTag", ""), rule.get("tag", "")) for rule in json.loads(report)["rules"]]
 
     def test_panel_applies_and_reloads_actual_json_subscription(self) -> None:
-        routing = self.root / "client-routing.json"
         rules = {
             "Name": "fixture", "DirectSites": ["domain:local.example.org"],
             "ProxySites": [], "BlockSites": [], "RouteOrder": "block-proxy-direct", "DomainStrategy": "IPIfNonMatch",
         }
-        routing.write_text(json.dumps(rules), encoding="utf-8")
-        config = self.install_role("panel", panel={"sub_json_routing_rules": str(routing)})
+        config = self.install_role("panel", xui_settings_file=self.xui_file(subJsonRoutingRules=rules))
         api = self.api(config)
         response = api.call(SETTING_READ, {})
         response.update(subTitle="Fixture profile title", smtpPassword="fixture-smtp-secret")
@@ -216,17 +222,26 @@ class RuntimeRoleTests(TestCase):
         rows = self.database()
         path = (rows.get("subJsonPath") or "/json/") + subscriber + "?view=raw"
 
-        def fetch_profile() -> str:
+        def fetch_profile(user_agent: str | None = None) -> str:
             with closing(_LoopbackHTTPS(SUB, config["subscription_port"])) as connection:
-                connection.request("GET", path)
+                if user_agent:
+                    connection.request("GET", rows["subPath"] + subscriber, headers={"User-Agent": user_agent})
+                else:
+                    connection.request("GET", path)
                 with connection.getresponse() as profile:
                     self.assertEqual(profile.status, 200)
-                    return json.dumps(json.loads(profile.read()))
+                    payload = json.loads(profile.read())
+                    if user_agent:
+                        self.assertIsInstance(payload, list)
+                    return json.dumps(payload)
 
         body = fetch_profile()
         self.assertIn("domain:local.example.org", body)
+        for user_agent in ("INCY/1.0", "Happ/1.0", "v2rayN/7.25.6"):
+            with self.subTest(user_agent=user_agent):
+                self.assertIn("domain:local.example.org", fetch_profile(user_agent))
         rules["DirectSites"] = ["domain:changed.example.org"]
-        routing.write_text(json.dumps(rules), encoding="utf-8")
+        self.xui_file(subJsonRoutingRules=rules)
         reconfigure.apply_config(self.directory, config, config, AUTH, interactive=False)
         body = fetch_profile()
         self.assertIn("domain:changed.example.org", body)
@@ -236,10 +251,38 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(rows["smtpPassword"], "fixture-smtp-secret")
         self.assertNotIn("fixture-smtp-secret", (self.directory / ROLE_STATE_FILE).read_text())
         self.assertTrue(rows["subJsonURI"].startswith(f"https://{SUB}:{config['subscription_port']}/"))
-        disabled = config | {"subscription_enabled": False}
+        disabled = config | {"xui_settings_file": self.xui_file(subEnable=False)}
         reconfigure.apply_config(self.directory, config, disabled, AUTH, interactive=False)
         self.assertEqual(self.database()["subEnable"], "false")
         lifecycle._panel_health(self.directory, disabled)
+
+    def test_role_free_install_reapply_and_reset_with_relative_settings_file(self) -> None:
+        panel_port, sub_port = free_port(), free_port()
+        while panel_port == sub_port:
+            sub_port = free_port()
+        self.xui_file(subEnable=False, subTitle="Initial role-free title")
+        job = self.root / "role-free.yml"
+        job.write_text(yaml.safe_dump({
+            "domain": "example.org", "email": "ops@example.org", "install_dir": str(self.directory),
+            "panel_port": panel_port, "subscription_port": sub_port, "nftguard": {"enabled": False},
+            "xui_settings_file": "xui-settings.yml",
+        } | AUTH), encoding="utf-8")
+        cli.main(["install", "--config", str(job)])
+        current = self.saved_config()
+        self.assertEqual(current["xui_settings_file"], str(self.root / "xui-settings.yml"))
+        self.assertEqual(self.database()["subEnable"], "false")
+        self.assertEqual(self.database()["subTitle"], "Initial role-free title")
+        path = self.database()["webBasePath"]
+        self.xui_file(subEnable=True, subTitle="Updated role-free title")
+        cli.main(["install", "--config", str(job)])
+        self.assertEqual(self.database()["subEnable"], "true")
+        self.assertEqual(self.database()["subTitle"], "Updated role-free title")
+        self.assertEqual(self.database()["webBasePath"], path)
+        self.xui_file(subEnable=False, subTitle="Reset role-free title")
+        cli.main(["reset", "--install-dir", str(self.directory), "--config", str(job), "--yes"])
+        self.assertEqual(self.database()["subEnable"], "false")
+        self.assertEqual(self.database()["subTitle"], "Reset role-free title")
+        self.assertNotEqual(self.database()["webBasePath"], path)
 
     def test_panel_reset_reapplies_role_and_offline_restore_clears_ownership(self) -> None:
         config = self.install_role("panel")
@@ -307,7 +350,10 @@ class RuntimeRoleTests(TestCase):
             self.directory = self.root / role
             self.certs = self.directory / "certs" / "live" / hostname
             try:
-                config = self.install_role(role, **overrides, panel_domain=hostname, subscription_enabled=False)
+                config = self.install_role(
+                    role, **(overrides | {"direct_xhttp": True, "direct_xhttp_port": free_port()}),
+                    direct_xhttp_address=hostname, panel_domain=hostname, xui_settings_file=self.xui_file(subEnable=False),
+                )
                 lifecycle._panel_health(self.directory, config)
                 token_output = StringIO()
                 with redirect_stdout(token_output):
@@ -318,10 +364,10 @@ class RuntimeRoleTests(TestCase):
                 self.clean_installation()
             name = f"{network}-{role}"
             docker(
-                "run", "-d", "--name", name, "--network", network,
+                "run", "-d", "--name", name, "--network", network, "--network-alias", hostname,
                 "--mount", f"type=bind,source={self.directory / 'db'},target=/etc/x-ui",
                 "--mount", f"type=bind,source={self.directory / 'certs'},target=/certs,readonly",
-                "-e", "XUI_ENABLE_FAIL2BAN=false", "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+                "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{hostname}/fullchain.pem", "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
             )
             self.addCleanup(docker, "rm", "-f", name, capture=True)
             address = docker(
@@ -330,55 +376,117 @@ class RuntimeRoleTests(TestCase):
             ).stdout.strip()
             nodes.append((role, config, token, base_path, address))
 
+        addresses = {config["panel_domain"]: address for _, config, _, _, address in nodes}
+        resolve = socket.getaddrinfo
+
+        def fixture_dns(host, *args, **kwargs):
+            return resolve(addresses.get(host, host), *args, **kwargs)
+
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=fixture_dns))
+        _, ru, _, ru_path, _ = nodes[0]
+        _, en, en_token, en_path, _ = nodes[1]
+        ru_api = PanelAPI(ru["panel_domain"], ru["panel_port"], ru_path)
+        ru_api.connection = HTTPSConnection(ru["panel_domain"], ru["panel_port"], timeout=8)
+        ru_api.login(AUTH["admin_username"], AUTH["admin_password"])
+        cert_der = ssl.PEM_cert_to_DER_cert(self.chain.read_text())
+        pin = base64.b64encode(hashlib.sha256(cert_der).digest()).decode()
+        child_options = {
+            "name": "nested-exit", "scheme": "https", "address": en["panel_domain"], "port": en["panel_port"],
+            "basePath": en_path, "apiToken": en_token, "enable": True, "allowPrivateAddress": True,
+            "tlsVerifyMode": "pin", "pinnedCertSha256": pin,
+        }
+        deadline = time.monotonic() + 20
+        while True:
+            probe = ru_api.call(f"{NODES}/test", child_options, sensitive=True)
+            if probe["status"] == "online":
+                break
+            self.assertLess(time.monotonic(), deadline, probe["error"])
+            time.sleep(0.5)
+        child = ru_api.call(f"{NODES}/add", child_options, sensitive=True)
+        deadline = time.monotonic() + 40
+        while not any(row.get("nodeId") == child["id"] for row in ru_api.call(transit.INBOUNDS, sensitive=True)):
+            self.assertLess(time.monotonic(), deadline, "RU did not import its child inbound.")
+            time.sleep(0.5)
+
+        panel_nodes = []
+        for role, node_config, token, base_path, _ in nodes:
+            token_file = self.root / f"{role}.token"
+            token_file.write_text(token)
+            token_file.chmod(0o600)
+            panel_nodes.append({
+                "name": role, "url": f"https://{node_config['panel_domain']}:{node_config['panel_port']}{base_path}",
+                "token_file": str(token_file), "inbounds": "all", "allow_private_address": True,
+            })
         self.directory = central_dir
         self.certs = central_dir / "certs" / "live" / PANEL
         render_compose = install.render_compose
 
         def include_fixture_dns(config):
             definition = yaml.safe_load(render_compose(config))
-            definition["services"]["panel"]["extra_hosts"] = [
-                f"{node_config['panel_domain']}:{address}" for _, node_config, _, _, address in nodes
-            ]
+            panel = definition["services"]["panel"]
+            panel["extra_hosts"] = [f"{host}:{address}" for host, address in addresses.items()]
+            panel["volumes"].append(f"{self.chain}:/fixture-ca.pem:ro")
+            panel["environment"]["SSL_CERT_FILE"] = "/fixture-ca.pem"
             return yaml.safe_dump(definition, sort_keys=False)
 
         with patch.object(install, "render_compose", include_fixture_dns):
-            config = self.install_role("panel")
+            config = self.install_role("panel", panel_nodes=panel_nodes)
+            reconfigure.apply_config(self.directory, config, config, AUTH, interactive=False)
         api = self.api(config)
-        cert_der = ssl.PEM_cert_to_DER_cert(self.chain.read_text())
-        pin = base64.b64encode(hashlib.sha256(cert_der).digest()).decode()
+        credentials = self.root / "node-auth.yml"
+        credentials.write_text(yaml.safe_dump(AUTH))
+        first = panel_nodes[0]
+        cli.main([
+            "node", "add", "--name", first["name"], "--url", first["url"], "--token-file", first["token_file"],
+            "--inbound", "all", "--allow-private-address", "--config", str(credentials),
+            "--install-dir", str(self.directory),
+        ])
+        registered = {row["name"]: row for row in api.call(f"{NODES}/list") if not row.get("transitive")}
+        self.assertEqual(set(registered), {"transit", "exit"})
         subscriber = "fixture-central-subscription"
-        client_ids = {}
-        for role, node_config, token, base_path, address in nodes:
-            node = api.call("panel/api/nodes/add", {
-                "name": role, "address": node_config["panel_domain"], "port": node_config["panel_port"],
-                "basePath": base_path, "apiToken": token, "enable": True, "allowPrivateAddress": True,
-                "tlsVerifyMode": "pin", "pinnedCertSha256": pin,
-            })
-            client_ids[role] = str(uuid4())
-            api.call("panel/api/inbounds/add", {
-                "remark": role, "enable": True, "listen": "", "port": free_port(),
-                "protocol": "vless", "nodeId": node["id"],
-                "settings": {"decryption": "none", "clients": [{
-                    "id": client_ids[role], "email": f"fixture-{role}", "enable": True, "subId": subscriber,
-                }]},
-                "streamSettings": {"network": "tcp", "security": "none"},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-            })
+        client_id = str(uuid4())
+        client_inbounds = []
+        node_ids = {}
+        for role, node_config, _, _, address in nodes:
+            node = registered[role]
+            node_ids[role] = node["id"]
+            self.assertEqual(node["inboundSyncMode"], "selected")
+            self.assertEqual(set(node["inboundTags"]), set(configured_inbound_tags(node_config)))
+            owned = [row for row in api.call(transit.INBOUNDS, sensitive=True) if row.get("nodeId") == node["id"]]
+            self.assertEqual(len(owned), len(node["inboundTags"]))
+            self.assertTrue(all(row["originNodeGuid"] == node["guid"] for row in owned))
+            client_inbounds.append(next(row["id"] for row in owned if row["port"] == node_config["direct_xhttp_port"]))
             with self.assertRaises(ConnectionRefusedError):
                 socket.create_connection((address, node_config["subscription_port"]), timeout=2).close()
+        for role, node_config, *_ in nodes:
+            deadline = time.monotonic() + 40
+            while True:
+                adopted = [
+                    entry for entry in api.call("panel/api/inbounds/list")
+                    if entry["nodeId"] == node_ids[role] and entry["port"] == node_config["direct_xhttp_port"]
+                ]
+                if adopted or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+            entry, = adopted
+            host, = api.call(f"panel/api/hosts/byInbound/{entry['id']}")
+            self.assertEqual(host["remark"], role)
+            self.assertEqual(json.loads(host["muxParams"]), {"enabled": False})
+        api.call("panel/api/clients/add", {
+            "client": {"id": client_id, "email": "fixture-central", "subId": subscriber, "enable": True},
+            "inboundIds": client_inbounds,
+        }, sensitive=True)
         path = (self.database().get("subJsonPath") or "/json/") + subscriber + "?view=raw"
         with closing(_LoopbackHTTPS(SUB, config["subscription_port"])) as connection:
             connection.request("GET", path)
             with connection.getresponse() as profile:
                 self.assertEqual(profile.status, 200)
                 body = json.dumps(json.loads(profile.read()))
-        for role, client_id in client_ids.items():
-            with self.subTest(role=role):
-                self.assertIn(client_id, body)
+        self.assertEqual(body.count(client_id), 2)
 
     def test_transit_install_from_preserves_template_and_two_factor_offline(self) -> None:
         _, _, _, overrides = self.make_transit_job(pending=True)
-        source_config = self.install_role("transit", **overrides, subscription_enabled=False)
+        source_config = self.install_role("transit", **overrides, xui_settings_file=self.xui_file(subEnable=False))
         source = backup_installation(self.directory) / "x-ui.db"
         with closing(sqlite3.connect(source)) as db, db:
             for key, value in (("twoFactorEnable", "true"), ("twoFactorToken", "JBSWY3DPEHPK3PXP")):
@@ -394,6 +502,7 @@ class RuntimeRoleTests(TestCase):
             "domain": "example.org", "email": "ops@example.org", "panel_port": free_port(),
             "subscription_port": free_port(), "reality": True, "reality_port": source_config["reality_port"],
             "nftguard": {"enabled": False},
+            "xui_settings_file": self.xui_file(subEnable=True),
         }))
         with patch.object(PanelAPI, "login", side_effect=AssertionError("install --from must stay offline")):
             cli.main(["install", "--from", str(source), "--config", str(job)])
@@ -406,7 +515,7 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(self.saved_config()["role"], "transit")
 
     def test_exit_apply_keeps_manual_kz_and_changes_the_running_router(self) -> None:
-        config = self.install_role("exit", subscription_enabled=False)
+        config = self.install_role("exit", xui_settings_file=self.xui_file(subEnable=False))
         self.assertEqual(self.database()["subEnable"], "false")
         api = self.api(config)
         current = json.loads(api.call(XRAY_READ, {}))
@@ -471,7 +580,7 @@ class RuntimeRoleTests(TestCase):
         blocked_domain = "before-restart.example.org"
         rule = {"type": "field", "ruleTag": "stable-fixture-route", "outboundTag": "blocked"}
         routing.write_text(json.dumps({"rules": [rule | {"domain": [f"domain:{blocked_domain}"]}]}))
-        config = self.install_role("exit", subscription_enabled=False, routing_file=str(routing))
+        config = self.install_role("exit", xui_settings_file=self.xui_file(subEnable=False), routing_file=str(routing))
         state = self.directory / ROLE_STATE_FILE
         before = (self.database()["xrayTemplateConfig"], state.read_bytes(), self.saved_config())
         original_rules = self.live_rules()
@@ -580,6 +689,16 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(json.loads((self.directory / ROLE_STATE_FILE).read_text())["transitPhase"], "active")
         self.wait_for_route(api, tag, exit_tag)
         self.assertEqual(self.route(api, tag, ip="77.88.8.8"), "direct")
+        inbound, = api.call(transit.INBOUNDS)
+        desired = config | {"reality_tag": "renamed-transit-tcp"}
+        reconfigure.apply_config(self.directory, config, desired, AUTH, interactive=False)
+        config = self.saved_config()
+        api = self.api(config)
+        renamed, = api.call(transit.INBOUNDS)
+        self.assertEqual(renamed["id"], inbound["id"])
+        self.assertEqual(renamed["tag"], "renamed-transit-tcp")
+        tag = renamed["tag"]
+        self.wait_for_route(api, tag, exit_tag)
         original_template = self.database()["xrayTemplateConfig"]
         original_state = (self.directory / ROLE_STATE_FILE).read_bytes()
         configured = json.loads(outbound.read_text())
@@ -595,6 +714,52 @@ class RuntimeRoleTests(TestCase):
         self.wait_for_route(api, tag, exit_tag)
         docker("stop", relay, capture=True)
         self.wait_for_route(api, tag, "blocked")
+
+    def test_exit_provisions_and_exports_one_client_and_cli_adds_another(self) -> None:
+        config = self.install_role(
+            "exit", reality=True, direct_xhttp=True, reality_port=free_port(), direct_xhttp_port=free_port(),
+        )
+        path = self.directory / "outbounds" / "ru1-transit.json"
+        api = self.api(config)
+        inbound_ids = sorted(item["id"] for item in api.call(transit.INBOUNDS))
+        service, = api.call("panel/api/clients/list")
+        self.assertEqual(service["email"], "ru1-transit")
+        self.assertEqual(sorted(service["inboundIds"]), inbound_ids)
+        outbound = json.loads(path.read_bytes())
+        server, = outbound["settings"]["vnext"]
+        self.assertEqual(server["users"][0]["id"], service["uuid"])
+        self.assertEqual(server["port"], config["reality_port"])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        original = path.read_bytes()
+        path.unlink()
+        reconfigure.apply_config(self.directory, config, config, AUTH, interactive=False)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(len(api.call("panel/api/clients/list")), 1)
+
+        credentials = self.root / "credentials.yml"
+        credentials.write_text(yaml.safe_dump(AUTH))
+        cli_export = self.root / "xhttp.json"
+        result = subprocess.run([
+            str(ASSETS.parents[1] / "setup-3x-ui"),
+            "client", "add", "--install-dir", str(self.directory), "--config", str(credentials),
+            "--name", "fixture-cli", "--inbound", config["direct_xhttp_tag"],
+            "--export-outbound", str(cli_export),
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(AUTH["admin_password"], result.stdout + result.stderr)
+        clients = {client["email"]: client for client in api.call("panel/api/clients/list")}
+        self.assertEqual(len(clients["fixture-cli"]["inboundIds"]), 1)
+        exported = json.loads(cli_export.read_bytes())
+        self.assertEqual(exported["streamSettings"]["network"], "xhttp")
+        endpoint = exported["settings"]["vnext"][0]
+        self.assertEqual(endpoint["port"], config["direct_xhttp_port"])
+        self.assertEqual(endpoint["users"][0]["id"], clients["fixture-cli"]["uuid"])
+
+        lifecycle.reset(self.directory, config, AUTH, interactive=False)
+        rebuilt, = self.api(config).call("panel/api/clients/list")
+        self.assertNotEqual(rebuilt["uuid"], service["uuid"])
+        outbound = json.loads(path.read_bytes())
+        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["id"], rebuilt["uuid"])
 
     def test_transit_client_traffic_stays_blocked_after_ordinary_restart(self) -> None:
         _, exit_tag, port, overrides = self.make_transit_job()
@@ -675,7 +840,7 @@ class RuntimeRoleTests(TestCase):
     def test_transit_reset_blocks_new_inbounds_before_reactivating_the_role(self) -> None:
         _, exit_tag, port, overrides = self.make_transit_job()
         relay = self.start_exit(port)
-        config = self.install_role("transit", **overrides, subscription_enabled=False)
+        config = self.install_role("transit", **overrides, xui_settings_file=self.xui_file(subEnable=False))
         previous_path = self.database()["webBasePath"]
         tag, = configured_inbound_tags(config)
         create_inbounds = lifecycle.create_inbounds
@@ -806,3 +971,150 @@ class RuntimeRoleTests(TestCase):
         self.start_exit(port)
         reconfigure.apply_config(self.directory, config, config, AUTH, interactive=False)
         self.wait_for_route(api, tag, exit_tag)
+
+    def test_node_replace_and_remove_preserve_client_and_subscription(self) -> None:
+        network = f"node-replace-{os.getpid()}"
+        docker("network", "create", network, capture=True)
+        self.addCleanup(docker, "network", "rm", network, capture=True)
+        central_dir = self.directory
+        hostname = "exit.example.org"
+
+        shared_tcp_port = free_port()
+        shared_xhttp_port = free_port()
+        while shared_xhttp_port == shared_tcp_port:
+            shared_xhttp_port = free_port()
+
+        def prepare_node_state(stage_name: str) -> tuple[Path, dict, str, str]:
+            node_dir = self.root / stage_name
+            self.directory = node_dir
+            self.certs = node_dir / "certs" / "live" / hostname
+            try:
+                node_cfg = self.install_role(
+                    "exit", reality=True, direct_xhttp=True, reality_port=shared_tcp_port,
+                    reality_address=hostname, direct_xhttp_address=hostname,
+                    direct_xhttp_port=shared_xhttp_port, panel_domain=hostname,
+                    xui_settings_file=self.xui_file(subEnable=False),
+                )
+                token_out = StringIO()
+                with redirect_stdout(token_out):
+                    lifecycle.rotate_token(node_dir, node_cfg, "central-fixture")
+                token = token_out.getvalue().split("Node API token: ", 1)[1].strip()
+                base_path = self.database()["webBasePath"]
+            finally:
+                self.clean_installation()
+            return node_dir, node_cfg, token, base_path
+
+        def start_node_container(node_dir: Path, cname: str) -> str:
+            docker(
+                "run", "-d", "--name", cname, "--network", network, "--network-alias", hostname,
+                "--mount", f"type=bind,source={node_dir / 'db'},target=/etc/x-ui",
+                "--mount", f"type=bind,source={node_dir / 'certs'},target=/certs,readonly",
+                "-e", "XUI_ENABLE_FAIL2BAN=false", f"-e", f"SSL_CERT_FILE=/certs/live/{hostname}/fullchain.pem",
+                "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+            )
+            self.addCleanup(docker, "rm", "-f", cname, capture=True)
+            return docker(
+                "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                cname, capture=True,
+            ).stdout.strip()
+
+        dir1, node_cfg1, token1, path1 = prepare_node_state("node-v1")
+        dir2, node_cfg2, token2, path2 = prepare_node_state("node-v2")
+        addr1 = start_node_container(dir1, f"{network}-v1")
+        addresses = {hostname: addr1}
+        resolve = socket.getaddrinfo
+
+        def fixture_dns(host, *args, **kwargs):
+            return resolve(addresses.get(host, host), *args, **kwargs)
+
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=fixture_dns))
+        token_file1 = self.root / "exit1.token"
+        token_file1.write_text(token1)
+        token_file1.chmod(0o600)
+        panel_nodes = [{
+            "name": "exit", "url": f"https://{hostname}:{node_cfg1['panel_port']}{path1}",
+            "token_file": str(token_file1), "inbounds": "all", "allow_private_address": True,
+        }]
+        sub_hosts = [{
+            "node": "exit", "address": hostname, "tcp_port": 443,
+            "tcp_inbound_port": node_cfg1["reality_port"], "xhttp_port": node_cfg1["direct_xhttp_port"],
+        }]
+        self.directory = central_dir
+        self.certs = central_dir / "certs" / "live" / PANEL
+        render_compose = install.render_compose
+
+        def include_fixture_dns(cfg):
+            definition = yaml.safe_load(render_compose(cfg))
+            panel = definition["services"]["panel"]
+            panel["extra_hosts"] = [f"{h}:{a}" for h, a in addresses.items()]
+            panel["volumes"].append(f"{self.chain}:/fixture-ca.pem:ro")
+            panel["environment"]["SSL_CERT_FILE"] = "/fixture-ca.pem"
+            return yaml.safe_dump(definition, sort_keys=False)
+
+        with patch.object(install, "render_compose", include_fixture_dns):
+            config = self.install_role("panel", panel_nodes=panel_nodes, subscription_hosts=sub_hosts)
+        api = self.api(config)
+        old_node = next(r for r in api.call(f"{NODES}/list") if not r.get("transitive") and r["name"] == "exit")
+        old_guid = old_node["guid"]
+        old_inbounds = [r["id"] for r in api.call(transit.INBOUNDS, sensitive=True) if r.get("nodeId") == old_node["id"]]
+        self.assertEqual(len(old_inbounds), 2)
+
+        subscriber = "fixture-replace-sub"
+        client_id = str(uuid4())
+        api.call("panel/api/clients/add", {
+            "client": {"id": client_id, "email": "fixture-replace", "subId": subscriber, "enable": True},
+            "inboundIds": old_inbounds,
+        }, sensitive=True)
+
+        # Reinstall the node from scratch (new panelGuid, new basePath, new token).
+        docker("rm", "-f", f"{network}-v1", capture=True)
+        addr2 = start_node_container(dir2, f"{network}-v2")
+        addresses[hostname] = addr2
+        self.directory = central_dir
+        self.certs = central_dir / "certs" / "live" / PANEL
+
+        # Update panel container /etc/hosts in-place to point hostname to the rebuilt node container.
+        compose(
+            self.directory, "exec", "-T", "panel", "/bin/sh", "-ec",
+            f"grep -v '{hostname}' /etc/hosts > /tmp/hosts && echo '{addr2} {hostname}' >> /tmp/hosts && cat /tmp/hosts > /etc/hosts && rm /tmp/hosts",
+        )
+        token_file2 = self.root / "exit2.token"
+        token_file2.write_text(token2)
+        token_file2.chmod(0o600)
+        credentials = self.root / "node-auth.yml"
+        credentials.write_text(yaml.safe_dump(AUTH))
+
+        cli.main([
+            "node", "replace", "--name", "exit",
+            "--url", f"https://{hostname}:{node_cfg2['panel_port']}{path2}",
+            "--token-file", str(token_file2), "--inbound", "all", "--allow-private-address",
+            "--yes", "--config", str(credentials), "--install-dir", str(self.directory),
+        ])
+        new_node = next(r for r in api.call(f"{NODES}/list") if not r.get("transitive") and r["name"] == "exit")
+        self.assertNotEqual(new_node["guid"], old_guid)
+        new_inbounds = [r for r in api.call(transit.INBOUNDS, sensitive=True) if r.get("nodeId") == new_node["id"]]
+        self.assertEqual(len(new_inbounds), 2)
+        self.assertFalse(any(r.get("nodeId") == old_node["id"] for r in api.call(transit.INBOUNDS, sensitive=True)))
+        xhttp_row = next(r for r in new_inbounds if r["port"] == node_cfg2["direct_xhttp_port"])
+        host_entry, = api.call(f"panel/api/hosts/byInbound/{xhttp_row['id']}")
+        self.assertEqual(host_entry["remark"], "exit")
+        client_row = next(r for r in api.call("panel/api/clients/list", sensitive=True) if r["email"] == "fixture-replace")
+        self.assertEqual(client_row["uuid"], client_id)
+        self.assertEqual(client_row["subId"], subscriber)
+
+        path = (self.database().get("subJsonPath") or "/json/") + subscriber + "?view=raw"
+        with closing(_LoopbackHTTPS(SUB, config["subscription_port"])) as connection:
+            connection.request("GET", path)
+            with connection.getresponse() as profile:
+                self.assertEqual(profile.status, 200)
+                body = json.dumps(json.loads(profile.read()))
+        self.assertEqual(body.count(client_id), 2)
+        self.assertEqual(self.saved_config()["panel_nodes"][0]["token_file"], str(token_file2))
+
+        cli.main([
+            "node", "remove", "--name", "exit", "--yes",
+            "--config", str(credentials), "--install-dir", str(self.directory),
+        ])
+        self.assertFalse(any(not r.get("transitive") and r["name"] == "exit" for r in api.call(f"{NODES}/list")))
+        self.assertFalse(any(r.get("nodeId") == new_node["id"] for r in api.call(transit.INBOUNDS, sensitive=True)))
+        self.assertEqual(self.saved_config()["panel_nodes"], [])

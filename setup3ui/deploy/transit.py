@@ -52,9 +52,10 @@ def prepare_transit(
     *,
     fresh: bool = False,
     force: bool = False,
+    expected_tags: Sequence[str] | None = None,
 ) -> TransitUpdate:
     """Validate both transit phases before the initial panel write."""
-    tags = configured_inbound_tags(config, verify_sniffing=fresh)
+    tags = list(expected_tags) if expected_tags is not None else configured_inbound_tags(config, verify_sniffing=fresh)
     tags = verify_transit_inbounds(api.call(INBOUNDS, sensitive=True), tags, require_expected=not fresh)
     if not inputs.outbounds and not config["transit"]["allow_pending_exits"]:
         raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
@@ -177,6 +178,9 @@ def apply_transit(
                     state=refresh_blocked_transit_state(update.previous, prepared.tags),
                 ))
                 raise TransitActivationTimeout(refreshed, refreshed_guard=True)
+            if enable_clients is not None and stage.changes_settings:
+                write_role(directory, api, replace(stage, current_template=stage.plan.template), before_write=before_write)
+                verify_blocked(api, prepared.tags)
             raise TransitActivationTimeout(stage)
         _verify_client_scope(api, prepared.tags)
         write_template(stage.plan.template, update.plan.template)

@@ -21,6 +21,18 @@ class InboundTemplateTests(TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.api = create_autospec(PanelAPI, instance=True)
+        hosts = []
+
+        def call_panel(endpoint, body=None, **_options):
+            if endpoint == "panel/api/inbounds/add":
+                return {"id": body["port"]}
+            if endpoint.startswith("panel/api/hosts/byInbound/"):
+                return hosts
+            if endpoint == "panel/api/hosts/add":
+                hosts.append(body | {"groupId": "fixture"})
+            return None
+
+        self.api.call.side_effect = call_panel
         self.config = {"domain": "example.org", "email": "fixture@example.org"}
         self.private_key = "a" * 43
         self.public_key = "b" * 43
@@ -83,7 +95,7 @@ class InboundTemplateTests(TestCase):
         _, created = self.api.call.call_args_list[0].args
         self.assertEqual(created["remark"], "Personal XHTTP")
         self.assertEqual(created["port"], 8443)
-        self.assertEqual(created["tag"], "xray-xhttp-reality-8443")
+        self.assertEqual(created["tag"], "in-8443-xhttp")
         self.assertEqual(created["settings"]["clients"], [])
         stream = created["streamSettings"]
         self.assertEqual(
@@ -129,14 +141,14 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(stream["xhttpSettings"]["path"], "/media/test")
         self.assertEqual(stream["xhttpSettings"]["serverMaxHeaderBytes"], 32768)
         self.assertEqual(stream["externalProxy"][0]["dest"], "edge.example.org")
-        self.assertEqual(stream["externalProxy"][0]["remark"], "Home")
+        self.assertEqual(stream["externalProxy"][0]["remark"], "edge")
         self.keys.assert_not_called()
 
         data["tag"] = ""
         data["streamSettings"]["externalProxy"][0]["port"] = 9443
         copy.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(
-            inbounds._cdn(config["cdn"][0], config)["tag"], "cdn-yandex-9443"
+            inbounds._cdn(config["cdn"][0], config)["tag"], "in-8080-xhttp-cdn-yandex"
         )
 
     def test_explicit_cdn_tag_is_used_for_creation_only(self) -> None:
@@ -148,7 +160,7 @@ class InboundTemplateTests(TestCase):
             "path": "/media/test",
             "port": 8081,
         }
-        self.assertEqual(inbounds._cdn(backend, {})["tag"], "cdn-yandex-443")
+        self.assertEqual(inbounds._cdn(backend, {})["tag"], "in-8081-xhttp-cdn-yandex")
         inbound = inbounds._cdn(backend | {"tag": "explicit-tag"}, {})
         self.assertEqual(inbound["tag"], "explicit-tag")
         _sync_cdn(inbound, backend | {"tag": "other-tag", "path": "/media/new"})
@@ -157,7 +169,7 @@ class InboundTemplateTests(TestCase):
             inbound["streamSettings"]["xhttpSettings"]["path"], "/media/new"
         )
 
-    def test_multiple_backends_from_one_provider_get_distinct_external_port_tags(
+    def test_multiple_backends_from_one_provider_get_distinct_listener_port_tags(
         self,
     ) -> None:
         config = validate_config(
@@ -181,8 +193,8 @@ class InboundTemplateTests(TestCase):
         first, second = (
             inbounds._cdn(backend, config)["tag"] for backend in config["cdn"]
         )
-        self.assertTrue(first.startswith("cdn-yandex-443-"))
-        self.assertTrue(second.startswith("cdn-yandex-443-"))
+        self.assertEqual(first, "in-8080-xhttp-cdn-yandex")
+        self.assertEqual(second, "in-8081-xhttp-cdn-yandex")
         self.assertNotEqual(first, second)
 
     def test_bad_template_fails_before_key_generation_and_api_calls(self) -> None:

@@ -11,6 +11,7 @@ from typing import Any, Never
 from setup3ui import ASSETS
 from setup3ui.config import merge_config, role_asset_root, role_profile
 from setup3ui.panel.inbounds import configured_inbound_tags
+from setup3ui.panel.xui_settings import SettingValue, read_xui_settings
 
 MATCHERS = {
     "domain", "ip", "port", "network", "sourceIP", "sourcePort", "localIP",
@@ -37,7 +38,7 @@ class RoleInputs:
     rules: list[dict[str, Any]] = field(default_factory=list)
     dns: dict[str, Any] = field(default_factory=dict)
     outbounds: list[dict[str, Any]] = field(default_factory=list)
-    subscription: dict[str, Any] = field(default_factory=dict)
+    xui_settings: dict[str, SettingValue] = field(default_factory=dict)
     files: dict[str, str] = field(default_factory=dict)
 
 
@@ -136,46 +137,18 @@ def _outbound(path: str, index: int, files: dict[str, str]) -> dict[str, Any]:
     return outbound
 
 
-def _validate_subscription_routing(routing: Mapping[str, Any]) -> None:
-    label = "panel.sub_json_routing_rules"
-    for field_name in (
-        "DomainStrategy", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSDomain", "DomesticDNSIP", "RouteOrder",
-    ):
-        value = routing.get(field_name)
-        if value is not None and not isinstance(value, str):
-            raise ValueError(f"{label}.{field_name} must be a string.")
-    for field_name in ("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp"):
-        value = routing.get(field_name)
-        if value is not None and (not isinstance(value, list) or not all(isinstance(item, str) for item in value)):
-            raise ValueError(f"{label}.{field_name} must be an array of strings.")
-    hosts = routing.get("DnsHosts")
-    if hosts is not None and (not isinstance(hosts, dict) or not all(isinstance(item, str) for item in hosts.values())):
-        raise ValueError(f"{label}.DnsHosts must map names to strings.")
-
-
 def load_role_inputs(config: Mapping[str, Any]) -> RoleInputs:
-    """Read role files from the installed or bundled location selected by the configuration."""
-    role = config["role"]
-    inputs = RoleInputs()
-    if role == "none":
-        return inputs
+    """Load panel settings and server Xray inputs from the selected files."""
+    role = config.get("role", "none")
     root = role_asset_root(Path(config["install_dir"]))
-    profile = role_profile(role, root)
-    if role == "panel":
-        settings = config["panel"]
-        routing = _asset_file(settings, profile.get("panel", {}), root, "sub_json_routing_rules", inputs.files)
-        _validate_subscription_routing(routing)
-        dns = settings["sub_json_dns"]
-        if dns:
-            _json_object(dns, "panel.sub_json_dns")
-        inputs.subscription = {
-            "subEnable": config["subscription_enabled"],
-            "subJsonEnable": settings["sub_json_enable"],
-            "subJsonRoutingRules": _canonical_json(routing),
-            "subJsonDns": dns,
-            "subDomain": config["subscription_domain"],
-        }
+    inputs = RoleInputs()
+    if role != "none":
+        inputs.xui_settings = read_xui_settings(root / "presets" / role / "xui-settings.yml")
+    if "xui_settings_file" in config:
+        inputs.xui_settings.update(read_xui_settings(Path(config["xui_settings_file"])))
+    if role in {"none", "panel"}:
         return inputs
+    profile = role_profile(role, root)
     routing = _asset_file(config, profile, root, "routing_file", inputs.files)
     if "domainStrategy" in routing and routing["domainStrategy"] != ROLE_STRATEGIES[role]:
         raise ValueError(f"routing_file domainStrategy must be {ROLE_STRATEGIES[role]} for {role}.")

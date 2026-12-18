@@ -80,6 +80,15 @@ class RestorePanelTest(unittest.TestCase):
         self.compose.assert_not_called()
         self.assertEqual(settings(self.active)["panelGuid"], "previous-guid")
 
+    def test_restore_verifies_local_reality_target_when_enabled(self) -> None:
+        local_cfg = CONFIG | {
+            "role": "transit", "domain": "ru1.example.org", "reality": True,
+            "reality_sni_mode": "local", "reality_local_target_port": 9443,
+        }
+        with patch("setup3ui.panel.restore.verify_local_reality_target") as verify_local:
+            restore_panel(self.directory, local_cfg, self.source)
+        verify_local.assert_called_once_with("ru1.example.org", 9443)
+
     def test_backup_without_credentials_is_rejected(self) -> None:
         with closing(sqlite3.connect(self.source)) as db, db:
             db.execute("DELETE FROM users")
@@ -92,6 +101,15 @@ class RestorePanelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixture failure"):
             restore_panel(self.directory, CONFIG, self.source)
         self.assertEqual(settings(self.active)["panelGuid"], "previous-guid")
+
+    def test_restore_verifies_local_reality_target_when_enabled(self) -> None:
+        local_cfg = CONFIG | {
+            "role": "transit", "domain": "ru1.example.org", "reality": True,
+            "reality_sni_mode": "local", "reality_local_target_port": 9443,
+        }
+        with patch("setup3ui.panel.restore.verify_local_reality_target") as verify_local:
+            restore_panel(self.directory, local_cfg, self.source)
+        verify_local.assert_called_once_with("ru1.example.org", 9443)
 
     def test_disabled_subscriptions_and_role_state_follow_restored_database(self) -> None:
         role_state = self.directory / ROLE_STATE_FILE

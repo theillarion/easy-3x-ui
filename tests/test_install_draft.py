@@ -263,7 +263,7 @@ class WizardTests(TestCase):
         ):
             self.run_wizard([
                 "", str(self.destination), "transit", "example.org", "test@example.org", "",
-                "y", "-", "-", "", "n", "n",
+                "y", "-", "-", "", "n", "", "n",
             ])
         self.assertIn("Transit requires outbound files", self.output.getvalue())
         ask_sni.assert_not_called()

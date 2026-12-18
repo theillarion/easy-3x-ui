@@ -5,14 +5,17 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from setup3ui.certificates.acme import certificate_lock
 from setup3ui.certificates.renewal import UNIT, UNIT_DIR
+from setup3ui.config import is_local_reality
 from setup3ui.deploy.caddy import prepare_caddy_image
-from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_role_state
+from setup3ui.deploy.managed import (
+    ROLE_STATE_FILE, backup_installation, compose, restore_role_state, restore_snapshot,
+)
 from setup3ui.deploy.nftguard import STATE_DIRECTORY, remove_table
 from setup3ui.deploy.role_apply import finish_role, prepare_role, verify_restored_xray, write_role
 from setup3ui.deploy.transit import apply_transit, prepare_transit
@@ -21,8 +24,16 @@ from setup3ui.host.docker import docker
 from setup3ui.host.files import atomic_write
 from setup3ui.panel.api import PanelAPI
 from setup3ui.panel.bootstrap import credentials, initialize_database
-from setup3ui.panel.health import database_subscription_enabled, verify_https, verify_subscriptions_disabled
-from setup3ui.panel.inbounds import create_inbounds
+from setup3ui.panel.health import (
+    database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
+)
+from setup3ui.panel.clients import has_exit_client, prepare_exit_client
+from setup3ui.panel.inbounds import create_inbounds, write_host
+from setup3ui.panel.managed_inbounds import panel_host_changes
+from setup3ui.panel.nodes import (
+    apply_node_remove, apply_node_replace, apply_nodes, check_node_files, prepare_node_remove,
+    prepare_node_replace, prepare_nodes,
+)
 from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import TRANSIT_PHASE, read_role_state
 from setup3ui.panel.roles import load_role_inputs
@@ -44,6 +55,10 @@ def _panel_health(directory: Path, config: Mapping[str, Any]) -> None:
         )
     else:
         verify_subscriptions_disabled(config["subscription_port"])
+    if is_local_reality(config):
+        verify_local_reality_target(config["domain"], config["reality_local_target_port"], directory / "www")
+    elif caddy and config.get("role") == "transit" and "domain" in config:
+        verify_https(config["domain"], 443, "/", {200})
 
 
 def _image_id(name: str) -> str:
@@ -128,9 +143,15 @@ def update(directory: Path, config: Mapping[str, Any], component: str | None) ->
 
 def uninstall(directory: Path, *, purge: bool) -> None:
     """Remove the managed containers. Keep local data unless purge was confirmed."""
+    from setup3ui.host.geo import COUNTRY_CACHE
+
     if directory == Path("/") or directory in (Path("/opt"), Path("/var"), Path("/usr")):
         raise ValueError("Use a directory dedicated to this installation.")
     config = directory / "config.yml"
+    if purge and list(directory.iterdir()) == [directory / COUNTRY_CACHE]:
+        (directory / COUNTRY_CACHE).unlink()
+        directory.rmdir()
+        return
     timer_service = UNIT_DIR / f"{UNIT}.service"
     if timer_service.is_file() and f" {directory} " in timer_service.read_text(encoding="utf-8"):
         run("systemctl", "disable", "--now", f"{UNIT}.timer")
@@ -156,7 +177,7 @@ def uninstall(directory: Path, *, purge: bool) -> None:
                 path.unlink()
             elif path.is_dir():
                 shutil.rmtree(path)
-        for name in (".certificate-applied", ".certificate.lock"):
+        for name in (".certificate-applied", ".certificate.lock", COUNTRY_CACHE):
             (directory / name).unlink(missing_ok=True)
     for name in ("caddy-config", "www"):
         path = directory / name
@@ -179,9 +200,14 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
     """Replace the database after backing up the current one."""
     import yaml
 
+    settings_path = auth.get("xui_settings_file", config.get("xui_settings_file"))
+    settings_path_changed = settings_path != config.get("xui_settings_file")
+    if settings_path_changed:
+        config = dict(config) | {"xui_settings_file": settings_path}
     role = config.get("role", "none")
-    inputs = load_role_inputs(config) if role != "none" else None
-    if role == "transit" and inputs is not None and not inputs.outbounds:
+    inputs = load_role_inputs(config)
+    check_node_files(config)
+    if role == "transit" and not inputs.outbounds:
         if (read_role_state(directory, role).get(TRANSIT_PHASE) == "active"
                 or not config["transit"]["allow_pending_exits"]):
             raise ValueError("Resetting this transit requires at least one outbound file.")
@@ -207,30 +233,39 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
                 config["subscription_port"],
                 fresh=True,
                 tls_at_panel=not proxy,
-                subscription_enabled=config.get("subscription_enabled", True),
             )
             compose(directory, "up", "-d", "--no-deps", "panel")
             _panel_health(directory, config)
             has_inbounds = config["reality"] or config["direct_xhttp"] or config["cdn"]
-            if inputs is not None or has_inbounds:
+            apply_role = role != "none" or bool(inputs.xui_settings)
+            if apply_role or has_inbounds:
                 port = 443 if proxy else config["panel_port"]
                 api = PanelAPI(panel, port, settings(database_dir / "x-ui.db")["webBasePath"])
                 api.login(username, password)
-                if role == "transit" and inputs is not None:
+                if role == "transit":
                     prepared = prepare_transit(directory, config, inputs, api, fresh=True)
                     role_update = apply_transit(
                         directory, api, prepared, enable_clients=lambda: create_inbounds(api, config, image),
                     )
                     _panel_health(directory, config)
                     finish_role(directory, config, role_update)
-                elif inputs is not None:
+                elif apply_role:
                     role_update = prepare_role(directory, config, inputs, api, fresh=True)
                     write_role(directory, api, role_update)
                     _panel_health(directory, config)
                     finish_role(directory, config, role_update)
+                if config.get("panel_nodes"):
+                    apply_nodes(api, prepare_nodes(api, config["panel_nodes"]))
+                    for host in panel_host_changes(api, config):
+                        write_host(api, host)
                 if has_inbounds and role != "transit":
                     create_inbounds(api, config, image)
             os.chmod(database_dir / "x-ui.db", 0o600)
+            subscription_enabled = database_subscription_enabled(settings(database_dir / "x-ui.db"))
+            if settings_path_changed:
+                atomic_write(directory / "config.yml", yaml.safe_dump(dict(config), sort_keys=False).encode(), 0o600)
+            if has_exit_client(config):
+                prepare_exit_client(api, directory, config).apply(api)
         except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt):
             try:
                 if old_db.is_dir():
@@ -239,6 +274,8 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
                         shutil.rmtree(database_dir)
                     old_db.rename(database_dir)
                     restore_role_state(directory, backup)
+                    if settings_path_changed:
+                        atomic_write(directory / "config.yml", (backup / "config.yml").read_bytes(), 0o600)
                 compose(directory, "up", "-d", "--no-deps", "panel")
                 _panel_health(directory, config)
                 if role != "none":
@@ -248,7 +285,7 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
             raise
     print(f"Previous database: {backup / 'x-ui.db'}")
     print(f"Panel: {panel_url}")
-    print(f"Subscription base URL: {sub_url}" if config.get("subscription_enabled", True) else "Local subscriptions are disabled.")
+    print(f"Subscription base URL: {sub_url}" if subscription_enabled else "Local subscriptions are disabled.")
     print(f"Node API token: {token}")
 
 
@@ -294,3 +331,124 @@ def rotate_token(directory: Path, config: Mapping[str, Any], name: str) -> None:
             raise ValueError(f"Token rollback failed. Backup: {backup}.") from exc
         raise
     print(f"Node API token: {token.group(1)}")
+
+
+def _sync_panel_nodes_config(
+    directory: Path,
+    config: Mapping[str, Any],
+    name: str,
+    replacement: Mapping[str, Any] | None,
+    *,
+    before_write: Callable[[], None] | None = None,
+) -> bool:
+    import yaml
+
+    nodes = config.get("panel_nodes")
+    if not isinstance(nodes, list):
+        return False
+    index = next((i for i, item in enumerate(nodes) if str(item.get("name", "")).casefold() == name.casefold()), None)
+    if index is None:
+        return False
+    if replacement is None:
+        updated = [*nodes[:index], *nodes[index + 1:]]
+    else:
+        updated = [*nodes[:index], dict(replacement), *nodes[index + 1:]]
+    if updated == nodes:
+        return False
+    if before_write is not None:
+        before_write()
+    atomic_write(directory / "config.yml", yaml.safe_dump(dict(config) | {"panel_nodes": updated}, sort_keys=False).encode(), 0o600)
+    return True
+
+
+def _run_with_panel_rollback(
+    directory: Path,
+    config: Mapping[str, Any],
+    action: Callable[[Callable[[], None]], None],
+) -> Path | None:
+    backup: Path | None = None
+
+    def mark_write() -> None:
+        nonlocal backup
+        if backup is None:
+            backup = backup_installation(directory)
+
+    try:
+        action(mark_write)
+    except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:
+        if backup is not None:
+            try:
+                compose(directory, "stop", "panel")
+                restore_snapshot(directory, backup)
+                compose(directory, "up", "-d", "--no-deps", "panel")
+                _panel_health(directory, config)
+                print(f"Previous installation restored. Backup: {backup}.")
+            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                applied = str(failure).rstrip(".") or type(failure).__name__
+                reason = str(exc).rstrip(".")
+                raise ValueError(
+                    f"Could not roll back. Operation failed: {applied}. Rollback failed: {reason}. Backup: {backup}."
+                ) from exc
+        raise
+    return backup
+
+
+def remove_panel_node(
+    directory: Path,
+    config: Mapping[str, Any],
+    api: PanelAPI,
+    name: str,
+    *,
+    interactive: bool,
+    confirmed: bool,
+) -> None:
+    """Remove a direct node from the central panel with backup and rollback."""
+    if config.get("role") != "panel":
+        raise ValueError("Manage nodes on the installation with role: panel.")
+    removal = prepare_node_remove(api, name)
+    if not confirmed:
+        if not interactive:
+            raise ValueError("Removing a node requires confirmation. Use --yes to confirm.")
+        if input(f"Back up the panel and remove node {removal.name} and its synced inbounds? [y/N] ").strip().lower() not in {"y", "yes"}:
+            print("Node removal cancelled.")
+            return
+
+    def run_action(mark_write: Callable[[], None]) -> None:
+        apply_node_remove(api, removal, before_write=mark_write)
+        _sync_panel_nodes_config(directory, config, removal.name, None, before_write=mark_write)
+
+    backup = _run_with_panel_rollback(directory, config, run_action)
+    if any(host.get("node") == removal.name for host in config.get("subscription_hosts", ())):
+        print(f"Note: subscription_hosts in {directory / 'config.yml'} still references {removal.name}.")
+    if backup:
+        print(f"Backup: {backup}")
+
+
+def replace_panel_node(
+    directory: Path,
+    config: Mapping[str, Any],
+    api: PanelAPI,
+    option: Mapping[str, Any],
+    *,
+    interactive: bool,
+    confirmed: bool,
+    reattach_clients: bool = True,
+) -> None:
+    """Replace or update a direct node on the central panel with backup and rollback."""
+    if config.get("role") != "panel":
+        raise ValueError("Manage nodes on the installation with role: panel.")
+    replacement = prepare_node_replace(api, option, reattach_clients=reattach_clients)
+    if not replacement.in_place and not confirmed:
+        if not interactive:
+            raise ValueError("Replacing a node with a new GUID requires confirmation. Use --yes to confirm.")
+        if input(f"Back up the panel and replace node {replacement.name} (new GUID)? [y/N] ").strip().lower() not in {"y", "yes"}:
+            print("Node replacement cancelled.")
+            return
+
+    def run_action(mark_write: Callable[[], None]) -> None:
+        apply_node_replace(api, replacement, before_write=mark_write, config=config)
+        _sync_panel_nodes_config(directory, config, replacement.name, option, before_write=mark_write)
+
+    backup = _run_with_panel_rollback(directory, config, run_action)
+    if backup:
+        print(f"Backup: {backup}")

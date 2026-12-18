@@ -307,3 +307,141 @@ class CliDispatchTests(TestCase):
         self.assertEqual(rules[1]["outboundTag"], "blocked")
         self.assertEqual(db_path.read_bytes(), original)
         self.assertFalse((self.directory / "role-state.json").exists())
+
+    def test_backup_defaults_detects_local_and_external_reality_inbounds(self) -> None:
+        for mode, target, names, expected in (
+            ("local", "127.0.0.1:9445", ["ru1.example.org"], {"reality_sni_mode": "local", "reality_local_target_port": 9445, "domain": "ru1.example.org"}),
+            ("external", "www.microsoft.com:443", ["www.microsoft.com"], {"reality_sni": ["www.microsoft.com"], "reality_target": "www.microsoft.com:443"}),
+        ):
+            with self.subTest(mode=mode):
+                db_path = self.directory / f"backup-{mode}.db"
+                with closing(sqlite3.connect(db_path)) as db, db:
+                    db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+                    db.execute("INSERT INTO settings VALUES ('webListen', '127.0.0.1')")
+                    db.execute("CREATE TABLE inbounds (enable INTEGER, protocol TEXT, stream_settings TEXT)")
+                    stream = json.dumps({
+                        "network": "tcp", "security": "reality",
+                        "realitySettings": {"serverNames": names, "target": target},
+                    })
+                    db.execute("INSERT INTO inbounds VALUES (1, 'vless', ?)", (stream,))
+                defaults = cli.backup_defaults(db_path)
+                for key, value in expected.items():
+                    self.assertEqual(defaults[key], value)
+        # Invalid JSON / missing inbounds table in backup_defaults returns {}.
+        bad_db = self.directory / "backup-bad.db"
+        with closing(sqlite3.connect(bad_db)) as db, db:
+            db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            db.execute("CREATE TABLE inbounds (enable INTEGER, protocol TEXT, stream_settings TEXT)")
+            db.execute("INSERT INTO inbounds VALUES (1, 'vless', 'not-json')")
+        self.assertEqual(cli._backup_reality_defaults(bad_db), {})
+        no_table_db = self.directory / "backup-empty.db"
+        with closing(sqlite3.connect(no_table_db)):
+            pass
+        self.assertEqual(cli._backup_reality_defaults(no_table_db), {})
+
+    def test_change_reality_sni_switches_transit_between_local_and_external(self) -> None:
+        from contextlib import nullcontext
+        import yaml
+        from setup3ui.config import validate_config
+
+        shutil.copytree(ASSETS / "roles", self.directory / "roles")
+        config_path = self.directory / "config.yml"
+        local_cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "install_dir": str(self.directory), "transit": {"allow_pending_exits": True},
+        })
+        (self.directory / "compose.yml").write_text("services: {}\n")
+        (self.directory / "db").mkdir(exist_ok=True)
+        (self.directory / "db" / "x-ui.db").write_bytes(b"db")
+        config_path.write_text(yaml.safe_dump(local_cfg))
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.check_root_owned_directory"),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply,
+            patch("setup3ui.interactive.ask_reality_sni", return_value={"reality_sni": ["www.microsoft.com"], "reality_target": "www.microsoft.com:443"}),
+            patch("builtins.input", side_effect=["external", "y"]),
+        ):
+            self.run_command("reality-sni")
+        applied = apply.call_args.args[2]
+        self.assertEqual(applied["reality_sni_mode"], "external")
+        self.assertEqual(applied["reality_sni"], ["www.microsoft.com"])
+
+        # Same mode (local -> local) prints "Settings already match." and skips apply.
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.check_root_owned_directory"),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply_noop,
+            patch("builtins.input", side_effect=["local"]),
+        ):
+            self.run_command("reality-sni")
+        apply_noop.assert_not_called()
+        self.assertIn("Settings already match.", self.stdout.getvalue())
+
+        # External -> local switches cleanly.
+        ext_cfg = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "install_dir": str(self.directory), "reality_sni_mode": "external",
+            "reality_sni": ["www.microsoft.com"], "transit": {"allow_pending_exits": True},
+        })
+        config_path.write_text(yaml.safe_dump(ext_cfg))
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.check_root_owned_directory"),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply_local,
+            patch("builtins.input", side_effect=["local", "y"]),
+        ):
+            self.run_command("reality-sni")
+        self.assertEqual(apply_local.call_args.args[2]["reality_sni_mode"], "local")
+
+    def test_use_installed_settings_preserves_transit_reality_mode_when_omitted(self) -> None:
+        from setup3ui.config import validate_config
+
+        shutil.copytree(ASSETS / "roles", self.directory / "roles", dirs_exist_ok=True)
+        current = validate_config({
+            "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
+            "install_dir": str(self.directory), "reality_sni_mode": "external",
+            "reality_sni": ["www.microsoft.com"], "transit": {"allow_pending_exits": True},
+        })
+        raw = {"role": "transit", "domain": "ru1.example.org", "email": "ops@example.org", "install_dir": str(self.directory), "transit": {"allow_pending_exits": True}}
+        candidate = validate_config(raw)
+        preserved = cli._use_installed_settings(raw, current, candidate)
+        self.assertEqual(preserved["reality_sni_mode"], "external")
+        self.assertEqual(preserved["reality_sni"], ["www.microsoft.com"])
+
+    def test_node_remove_and_replace_dispatch(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = {
+                "role": "panel", "https": "caddy", "domain": "example.org", "email": "ops@example.org",
+                "panel_domain": "master.example.org", "subscription_domain": "gateway.example.org",
+            }
+            api = object()
+            with (
+                patch("setup3ui.deploy.managed.operation_lock", return_value=nullcontext()),
+                patch("setup3ui.deploy.managed.managed_directory", return_value=root),
+                patch.object(cli, "read_config", return_value=config),
+                patch("setup3ui.deploy.reconfigure._login", return_value=api),
+                patch("setup3ui.deploy.lifecycle.remove_panel_node") as remove_fn,
+                patch("setup3ui.deploy.lifecycle.replace_panel_node") as replace_fn,
+            ):
+                cli.main(["node", "remove", "--name", "RU1", "--yes", "--install-dir", str(root)])
+                remove_fn.assert_called_once()
+                self.assertEqual(remove_fn.call_args.args[3], "RU1")
+                self.assertTrue(remove_fn.call_args.kwargs["confirmed"])
+
+                cli.main([
+                    "node", "replace", "--name", "RU1", "--url", "https://ru1.example.org/p/",
+                    "--token-file", "/root/ru1.token", "--inbound", "all", "--no-reattach-clients",
+                    "--yes", "--install-dir", str(root),
+                ])
+                replace_fn.assert_called_once()
+                self.assertEqual(replace_fn.call_args.args[3]["name"], "RU1")
+                self.assertTrue(replace_fn.call_args.kwargs["confirmed"])
+                self.assertFalse(replace_fn.call_args.kwargs["reattach_clients"])
+
+            with self.assertRaises(SystemExit) as bad:
+                cli.main(["node", "remove", "--name", "bad name", "--yes", "--install-dir", str(root)])
+            self.assertEqual(bad.exception.code, 1)

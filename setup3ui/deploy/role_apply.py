@@ -16,12 +16,13 @@ from setup3ui import ASSETS
 from setup3ui.deploy.managed import compose
 from setup3ui.panel.api import PanelAPI, PanelResponseUnavailable
 from setup3ui.panel.health import database_subscription_enabled, verify_https
+from setup3ui.panel.inbounds import configured_inbound_tags, verify_transit_inbounds
 from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import RolePlan, plan_role, read_role_state, setting_matches, write_role_state
-from setup3ui.panel.inbounds import configured_inbound_tags, verify_transit_inbounds
 from setup3ui.panel.roles import (
     MASK, ROLE_STRATEGIES, SYSTEM_RULES, TRANSIT_BLOCK_TAG, XRAY_REVISION_PREFIX, RoleInputs, _json_file, _json_object,
 )
+from setup3ui.panel.xui_settings import REDACTED_FIELDS
 
 XRAY_READ = "panel/api/xray/"
 XRAY_UPDATE = "panel/api/xray/update"
@@ -142,16 +143,23 @@ def _settings_match(observed: Mapping[str, Any], expected: Mapping[str, Any]) ->
     return all(key in observed and setting_matches(key, observed[key], value) for key, value in expected.items())
 
 
-def _db_subscription_values(rows: Mapping[str, str]) -> dict[str, Any]:
-    return {
-        "subEnable": database_subscription_enabled(rows),
-        "subJsonEnable": rows.get("subJsonEnable", "false") == "true",
-        "subJsonRoutingRules": rows.get("subJsonRoutingRules", ""),
-        "subJsonDns": rows.get("subJsonDns", ""),
-        "subDomain": rows.get("subDomain", ""),
-        "subJsonURI": rows.get("subJsonURI", ""),
-        "subJsonPath": rows.get("subJsonPath", "/json/"),
-    }
+def _read_desired_settings(
+    api: PanelAPI, rows: Mapping[str, str], desired_keys: set[str],
+) -> dict[str, Any]:
+    values = _read_all_settings(api)
+    missing = desired_keys - values.keys() - REDACTED_FIELDS
+    if missing:
+        fields = ", ".join(sorted(missing))
+        raise ValueError(f"The installed 3x-ui API does not expose these settings: {fields}.")
+    # Compare redacted values only when explicitly requested by the operator.
+    values.update({key: rows.get(key, "") for key in desired_keys & REDACTED_FIELDS})
+    return values
+
+
+def _persisted_setting(desired: object) -> str:
+    if type(desired) is bool:
+        return str(desired).lower()
+    return str(desired)
 
 
 def check_xray(directory: Path, template: Mapping[str, Any]) -> None:
@@ -283,6 +291,31 @@ def verify_running_xray(directory: Path, template: Mapping[str, Any], *, role: s
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 
+def verify_running_inbounds(directory: Path, expected: set[str], retired: set[str]) -> None:
+    """Check that the live Xray API reports the new listener tags."""
+    deadline = time.monotonic() + XRAY_RUNTIME_TIMEOUT
+    while True:
+        try:
+            raw = compose(directory, "exec", "-T", "panel", "cat", "/app/bin/config.json", capture=True, timeout=3).stdout
+            runtime = _json_object(raw, "the running Xray configuration")
+            port, = (item["port"] for item in runtime["inbounds"] if item.get("tag") == "api")
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Invalid local Xray API port.")
+            report = compose(
+                directory, "exec", "-T", "panel", "sh", "-ec",
+                'server="$1"; set -- /app/bin/xray-linux-*; exec "$1" api lsi --server="$server" --timeout=2 --isOnlyTags=true',
+                "sh", f"127.0.0.1:{port}", capture=True, timeout=3,
+            ).stdout
+            tags = {item["tag"] for item in _json_object(report, "Xray listeners")["inbounds"]}
+            if expected <= tags and not retired & tags:
+                return
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError("The running Xray did not confirm the inbound tag change.")
+        time.sleep(0.5)
+
+
 def verify_restored_xray(directory: Path, role: str) -> None:
     """Verify the restored persisted template against Xray without logging in to the panel."""
     template, _ = _local_template(settings(directory / "db" / "x-ui.db"))
@@ -312,10 +345,7 @@ def prepare_role(
         else:
             template, url, runtime_outbound_tags = _xray_from_api(api)
         _check_runtime_order(database, config["role"], runtime_outbound_tags)
-    all_settings = _read_all_settings(api)
-    required = inputs.subscription.keys() | {"subEnable"}
-    if not required <= all_settings.keys():
-        raise ValueError("3x-ui did not return all required subscription settings.")
+    all_settings = _read_desired_settings(api, rows, set(inputs.xui_settings))
     previous = {} if fresh else read_role_state(directory, config["role"])
     plan = plan_role(
         config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
@@ -377,13 +407,22 @@ def write_role(
     """Write and confirm changed objects, restarting services that read them on startup."""
     write_xray(api, update.current_template, update.plan.template, update.outbound_test_url, before_write=before_write)
     if update.changes_settings:
-        form = update.current_settings | update.plan.settings
-        # The browser view has presence flags, while the update endpoint accepts AllSetting itself.
-        form = {key: value for key, value in form.items() if not (key.startswith("has") and key[3:4].isupper())}
+        # Leave redacted credentials out unless explicitly set. 3x-ui preserves them on update.
+        form = {
+            key: value for key, value in update.current_settings.items()
+            if key not in REDACTED_FIELDS and not (key.startswith("has") and key[3:4].isupper())
+        } | update.plan.settings
+        secret_keys = REDACTED_FIELDS & update.plan.settings.keys()
+
+        def confirmed() -> bool:
+            rows = settings(directory / "db" / "x-ui.db") if secret_keys else {}
+            observed = _read_desired_settings(api, rows, set(update.plan.settings))
+            return _settings_match(observed, update.plan.settings)
+
         _write_confirmed(
             lambda: api.call(SETTING_UPDATE, form, sensitive=True, write=True),
-            lambda: _settings_match(_read_all_settings(api), update.plan.settings),
-            "subscription settings",
+            confirmed,
+            "panel settings",
             before_write=before_write,
         )
         compose(directory, "restart", "panel")
@@ -391,12 +430,19 @@ def write_role(
 
 def finish_role(directory: Path, config: Mapping[str, Any], update: RoleUpdate) -> None:
     """Verify persisted settings and record ownership after service health checks."""
-    check_json = config["role"] == "panel" and update.plan.settings["subEnable"] and update.plan.settings["subJsonEnable"]
-    if update.changes_settings or check_json:
+    if update.changes_settings or config["role"] == "panel":
         rows = settings(directory / "db" / "x-ui.db")
-        if not _settings_match(_db_subscription_values(rows), update.plan.settings):
-            raise ValueError("3x-ui subscription settings differ after restarting the panel.")
-    if check_json:
+    else:
+        rows = {}
+    if update.changes_settings:
+        expected = {key: _persisted_setting(value) for key, value in update.plan.settings.items()}
+        mismatches = {
+            key for key, value in expected.items() if key not in rows or not setting_matches(key, rows[key], value)
+        }
+        if mismatches:
+            fields = ", ".join(sorted(mismatches))
+            raise ValueError(f"3x-ui settings differ after restarting the panel: {fields}.")
+    if config["role"] == "panel" and database_subscription_enabled(rows) and rows.get("subJsonEnable") == "true":
         path = rows.get("subJsonPath") or "/json/"
         if not re.fullmatch(r"/[A-Za-z0-9_~/.-]*/", path) or {".", ".."} & set(path.split("/")):
             raise ValueError("The panel has an invalid JSON subscription path.")
@@ -441,7 +487,7 @@ def render_live_role(
     client_tags = _local_transit_tags(database, config) if config["role"] == "transit" else []
     plan = plan_role(
         config, inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
-        _db_subscription_values(rows), previous, force=force,
+        rows, previous, force=force,
         runtime_outbound_tags=tags, client_tags=client_tags,
     )
     preview = _redact(plan.template)

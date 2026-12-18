@@ -5,6 +5,21 @@
 domain: example.com
 email: admin@example.com
 # role: none  # panel, transit or exit use a dedicated profile.
+# For panel only. The profile starts with an empty list.
+# panel_nodes:
+#   - name: EN1
+#     url: https://en-panel.example.com/example-panel-path/
+#     token_file: /root/node-tokens/en1.token
+#     inbounds: all
+# For exit only. The profile already provides these values.
+# exit_client:
+#   name: ru1-transit
+#   flow: xtls-rprx-vision
+#   inbounds: all
+#   export_inbound: auto
+#   export_outbound: ru1-transit.json
+# xui_settings_file: ./local-configs/xui-local-settings.yml  # Relative to this file.
+# direct_xhttp_address: vpn.example.com  # Public endpoint for direct XHTTP.
 # docker_user: deploy  # Uses the user who ran sudo when omitted.
 https: caddy
 reality: true
@@ -15,7 +30,10 @@ nftguard:
   enable_vk_output: false
   allow_cidrs: ""  # Comma-separated management IPv4 addresses or CIDRs.
   allow_cidrs6: ""  # Comma-separated management IPv6 addresses or CIDRs.
-# Uncomment this group to select a REALITY SNI when applying this file.
+# Uncomment this group for transit with Caddy and TCP REALITY (defaults to local).
+# reality_sni_mode: local
+# reality_local_target_port: 9443
+# Uncomment this group to select an external REALITY SNI when applying this file.
 # reality_sni_auto: true
 # reality_sni_scan: top10  # Or scanner to discover names in an IPv4 subnet.
 # reality_sni: [www.cloudflare.com, www.microsoft.com]  # Fallback order.

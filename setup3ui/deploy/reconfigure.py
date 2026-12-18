@@ -1,46 +1,44 @@
 """Apply domain and inbound changes to a managed installation."""
 
 import getpass
-import json
 import subprocess
 import sys
 from collections.abc import Mapping
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from setup3ui.certificates.acme import issue_certificate
 from setup3ui.certificates.renewal import install_renewal_timer
+from setup3ui.config import is_local_reality, reality_sni_names, reality_target_address
 from setup3ui.deploy.caddy import render_caddy
 from setup3ui.deploy.lifecycle import _panel_health
 from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose, restore_snapshot
-from setup3ui.deploy.role_apply import finish_role, prepare_role, verify_restored_xray, verify_running_xray, write_role
+from setup3ui.deploy.role_apply import (
+    _xray_from_api, check_xray, finish_role, prepare_role, revise_xray_template,
+    verify_restored_xray, verify_running_inbounds, verify_running_xray, write_role, write_xray,
+)
 from setup3ui.deploy.transit import TransitActivationTimeout, apply_transit, prepare_transit, verify_blocked
 from setup3ui.host.dns import check_dns
 from setup3ui.host.files import atomic_write
 from setup3ui.host.preflight import tcp_listeners
+from setup3ui.host.reality import check_external_target_loop, probe, report_probes
 from setup3ui.panel.api import PanelAPI
-from setup3ui.panel.inbounds import _cdn
+from setup3ui.panel.clients import has_exit_client, prepare_exit_client
+from setup3ui.panel.health import verify_local_reality_target
+from setup3ui.panel.inbounds import (
+    _cdn, add_inbound, default_reality_tag, host_remark, inbound_remark, prepare_host, write_host,
+)
+from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
+from setup3ui.panel.nodes import apply_nodes, prepare_nodes
 from setup3ui.panel.restore import settings
-from setup3ui.panel.roles import load_role_inputs
+from setup3ui.panel.role_state import read_role_state, retag_role_state, write_role_state
+from setup3ui.panel.roles import load_role_inputs, with_transit_block
 from setup3ui.panel.tls import configure_panel_tls
 
-TRANSPORT_KEYS = {"reality_sni", "reality_target", "direct_xhttp_path", "reality_address"}
-
-
-def _inbound(api: PanelAPI, tag: str) -> dict[str, Any]:
-    data = api.call("panel/api/inbounds/list")
-    if not isinstance(data, list):
-        raise ValueError("3x-ui did not return its inbounds.")
-    matches = [entry for entry in data if isinstance(entry, dict) and entry.get("tag") == tag]
-    if len(matches) != 1:
-        raise ValueError(f"Expected one inbound with tag {tag}, got {len(matches)}.")
-    inbound: dict[str, Any] = matches[0]
-    print(f"Inbound {tag}: {inbound['remark']}")
-    if not isinstance(inbound.get("id"), int) or inbound.get("protocol") != "vless":
-        raise ValueError(f"Inbound {tag} is not a VLESS inbound with an ID.")
-    if isinstance(inbound.get("streamSettings"), str):
-        inbound["streamSettings"] = json.loads(inbound["streamSettings"])
-    return inbound
+REALITY_SNI_KEYS = {"reality_sni_mode", "reality_sni", "reality_target", "reality_local_target_port"}
+TRANSPORT_KEYS = REALITY_SNI_KEYS | {"direct_xhttp_path", "reality_address"}
+LOCKED_TRANSIT_KEYS = {"direct_xhttp_path", "reality_address", "inbound_templates"}
 
 
 def _login(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *, interactive: bool) -> PanelAPI:
@@ -68,15 +66,15 @@ def _edit_reality(inbound: dict[str, Any], desired: Mapping[str, Any], *, is_xht
     expected = "xhttp" if is_xhttp else "tcp"
     if stream.get("network") not in {expected, "raw" if not is_xhttp else expected} or not isinstance(reality, dict):
         raise ValueError(f"{inbound['tag']} is not the expected REALITY inbound.")
-    names = desired["reality_sni"]
-    reality.update(serverNames=names, target=desired.get("reality_target", f"{names[0]}:443"))
+    names = reality_sni_names(desired)
+    reality.update(serverNames=names, target=reality_target_address(desired))
     reality.setdefault("settings", {}).update(serverName=names[0])
     if is_xhttp:
         stream["xhttpSettings"]["path"] = desired["direct_xhttp_path"]
     elif desired["https"] == "caddy":
         proxies = stream.get("externalProxy")
         if isinstance(proxies, list) and len(proxies) == 1:
-            proxies[0]["dest"] = desired["reality_address"]
+            proxies[0].update(dest=desired["reality_address"], remark=host_remark(desired["reality_address"]))
 
 
 def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
@@ -89,7 +87,8 @@ def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
     stream["xhttpSettings"]["path"] = backend["path"]
     proxies[0]["dest"] = backend["edge"]
     if backend.get("remark"):
-        inbound["remark"] = proxies[0]["remark"] = backend["remark"]
+        inbound["remark"] = backend["remark"]
+    proxies[0]["remark"] = host_remark(backend["edge"])
 
 
 def _reload_caddy(directory: Path) -> None:
@@ -112,7 +111,6 @@ def apply_config(
     *,
     interactive: bool = True,
     force_role_conflicts: bool = False,
-    manage_subscriptions: bool = False,
 ) -> None:
     """Apply supported config changes with rollback from a local snapshot."""
     import yaml
@@ -139,69 +137,145 @@ def apply_config(
     if previous_cdns.keys() - next_cdns.keys():
         raise ValueError("Keep existing CDN ports when applying a config.")
     added = next_cdns.keys() - previous_cdns.keys()
+    needed_ports = set(added)
+    if is_local_reality(desired) and (
+        not is_local_reality(current)
+        or desired["reality_local_target_port"] != current.get("reality_local_target_port")
+    ):
+        needed_ports.add(desired["reality_local_target_port"])
+    need_local_stage = (
+        desired["https"] == "caddy"
+        and is_local_reality(desired)
+        and (
+            not is_local_reality(current)
+            or desired["domain"] != current.get("domain")
+            or desired["reality_local_target_port"] != current.get("reality_local_target_port")
+        )
+    )
     for port, address, owners in tcp_listeners():
-        if port in added:
+        if port in needed_ports:
             raise ValueError(f"TCP port {port} is in use at {address} by {', '.join(owners) or 'unknown owner'}.")
+        if need_local_stage and port == 80 and (not owners or any(not owner.startswith("caddy ") for owner in owners)):
+            raise ValueError(
+                f"TCP port 80 for ACME HTTP-01 is in use at {address} by {', '.join(owners) or 'unknown owner'}."
+            )
     changed = {name for name in desired.keys() | current.keys() if desired.get(name) != current.get(name)}
     role = desired.get("role", "none")
-    if role == "transit" and changed & (TRANSPORT_KEYS | {
-        "cdn", "reality_tag", "direct_xhttp_tag", "inbound_templates",
-    }):
-        raise ValueError("Keep the existing client inbounds when reapplying a transit role.")
-    auth_required = bool(changed & TRANSPORT_KEYS and (current["reality"] or current["direct_xhttp"]))
-    cdn_changes = []
-    for port in sorted(previous_cdns):
-        previous, backend = previous_cdns[port], next_cdns[port]
-        if previous["provider"] != backend["provider"]:
+    if role == "transit" and (changed & LOCKED_TRANSIT_KEYS or added):
+        raise ValueError("Keep the existing client transports when reapplying a transit role.")
+    for port in previous_cdns:
+        if previous_cdns[port]["provider"] != next_cdns[port]["provider"]:
             raise ValueError(f"Provider of the existing CDN on {port} cannot change.")
-        if any(previous.get(key) != backend.get(key) for key in ("path", "edge", "remark")):
-            cdn_changes.append(backend)
-    changes: list[dict[str, Any]] = []
-    api = None
-    apply_role = role != "none" or manage_subscriptions or "subscription_enabled" in changed
-    if auth_required or cdn_changes or added or apply_role:
-        api = _login(directory, current, auth, interactive=interactive)
-        for name, needed, xhttp in (
-            ("reality_tag", current["reality"] and bool(changed & (TRANSPORT_KEYS - {"direct_xhttp_path"})), False),
-            (
-                "direct_xhttp_tag",
-                current["direct_xhttp"] and bool(changed & (TRANSPORT_KEYS - {"reality_address"})),
-                True,
-            ),
+        if role == "transit" and any(
+            previous_cdns[port].get(key) != next_cdns[port].get(key) for key in ("path", "edge", "origin")
         ):
-            if needed:
-                tag = desired.get(name)
-                if not tag:
-                    raise ValueError(f"Set {name} to the existing inbound tag.")
-                inbound = _inbound(api, tag)
-                _edit_reality(inbound, desired, is_xhttp=xhttp)
-                changes.append(inbound)
-        for backend in cdn_changes:
-            if not backend.get("tag"):
-                raise ValueError(f"Set the tag for the existing CDN on {backend['port']}.")
-            inbound = _inbound(api, backend["tag"])
-            if inbound["port"] != backend["port"]:
-                raise ValueError(f"Inbound {backend['tag']} does not use port {backend['port']}.")
-            _sync_cdn(inbound, backend)
-            changes.append(inbound)
+            raise ValueError("Keep existing CDN endpoints when reapplying a transit role.")
+    inputs = load_role_inputs(desired)
+    apply_role = role != "none" or bool(inputs.xui_settings)
+    host_changes = []
+    node_updates = []
+    node_changes = False
+    changes: list[dict[str, Any]] = []
+    aliases: dict[str, str] = {}
+    observed_tags: list[str] = []
+    api = None
+    local_inbounds = current["reality"] or current["direct_xhttp"] or previous_cdns
+    flags: dict[str, str] = {}
+    saved_tags: dict[str, str] = {}
+    if local_inbounds or added or apply_role:
+        api = _login(directory, current, auth, interactive=interactive)
+        inbounds = read_inbounds(api) if local_inbounds else []
+        occupied = {item.get("tag") for item in inbounds}
 
+        def plan_inbound(inbound: dict[str, Any], previous: dict[str, Any], tag: str) -> None:
+            old_tag = previous["tag"]
+            observed_tags.append(old_tag)
+            if tag in {"", "api"} or tag != old_tag and tag in occupied | set(aliases.values()):
+                raise ValueError(f"Cannot rename inbound {old_tag} to occupied or reserved tag {tag}.")
+            if old_tag != tag:
+                aliases[old_tag] = tag
+            inbound["tag"] = tag
+            if inbound != previous:
+                changes.append(inbound)
+
+        for name, xhttp in (("reality", False), ("direct_xhttp", True)):
+            if not current[name]:
+                continue
+            port_key = "direct_xhttp_port" if xhttp else (
+                "reality_backend_port" if current["https"] == "caddy" else "reality_port"
+            )
+            previous = listener(inbounds, current[port_key], "xhttp" if xhttp else "tcp", "reality")
+            inbound = deepcopy(previous)
+            transport_keys = TRANSPORT_KEYS - ({"reality_address"} if xhttp else {"direct_xhttp_path"})
+            if changed & transport_keys:
+                _edit_reality(inbound, desired, is_xhttp=xhttp)
+            remark = desired.get(f"{name}_remark", inbound["remark"])
+            inbound["remark"] = inbound_remark(desired, remark, flags)
+            tag = desired.get(f"{name}_tag", default_reality_tag(desired, xhttp=xhttp))
+            saved_tags[f"{name}_tag"] = tag
+            plan_inbound(inbound, previous, tag)
+            if xhttp:
+                address = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
+                host = prepare_host(
+                    api, inbound["id"], address, current[port_key], xhttp=True,
+                    previous_address=current.get("direct_xhttp_address"),
+                )
+            elif desired["https"] == "caddy" and "reality_address" not in changed:
+                host = prepare_host(api, inbound["id"], desired["reality_address"], 443, xhttp=False)
+            else:
+                host = None
+            if host:
+                host_changes.append(host)
+
+        for port in sorted(previous_cdns):
+            backend = next_cdns[port]
+            previous = listener(inbounds, port, "xhttp", "none")
+            inbound = deepcopy(previous)
+            template = _cdn(backend, desired)
+            if any(previous_cdns[port].get(key) != backend.get(key) for key in ("path", "edge", "remark")):
+                _sync_cdn(inbound, backend)
+            inbound["remark"] = inbound_remark(desired, backend.get("remark", inbound["remark"]), flags)
+            plan_inbound(inbound, previous, template["tag"])
+            if previous_cdns[port]["edge"] == backend["edge"]:
+                proxy = template["streamSettings"]["externalProxy"][0]
+                host = prepare_host(api, inbound["id"], backend["edge"], proxy["port"], xhttp=False, security="tls")
+                if host:
+                    host_changes.append(host)
+        node_updates = prepare_nodes(api, desired.get("panel_nodes", ()))
+        node_changes = any(node.needs_write(api) or not node.synced(api) for node in node_updates)
+        if not node_changes:
+            host_changes.extend(panel_host_changes(api, desired))
+
+    caddy = desired["https"] == "caddy"
+    caddyfile = directory / "caddy-config" / "Caddyfile"
+    new_caddyfile = render_caddy(desired).encode() if caddy else b""
+    caddy_changed = caddy and caddyfile.read_bytes() != new_caddyfile
     role_update = None
     transit = None
+    exit_client = None
+    provision_exit = has_exit_client(desired)
     if apply_role:
         assert api is not None
-        inputs = load_role_inputs(desired)
         if role == "transit":
-            transit = prepare_transit(directory, desired, inputs, api, force=force_role_conflicts)
+            transit = prepare_transit(
+                directory, desired, inputs, api, force=force_role_conflicts,
+                expected_tags=observed_tags if local_inbounds else None,
+            )
             role_update = transit.update
         else:
             role_update = prepare_role(
                 directory, desired, inputs, api, force=force_role_conflicts,
                 fresh=role == "none" and not (directory / ROLE_STATE_FILE).exists(),
             )
+        if provision_exit and not (changes or added or host_changes):
+            exit_client = prepare_exit_client(api, directory, dict(desired) | saved_tags)
         if (
-            not changed and not role_update.changes_xray and not role_update.changes_settings
+            not changed and not changes and not host_changes and not caddy_changed
+            and not role_update.changes_xray and not role_update.changes_settings
             and role_update.previous == role_update.plan.state
             and not (transit and transit.transition)
+            and not (exit_client and exit_client.needs_update(api))
+            and not node_changes
         ):
             if transit and not transit.exits:
                 verify_blocked(api, transit.tags)
@@ -210,15 +284,34 @@ def apply_config(
             print("Settings already match.")
             return
 
+    original_template = translated_template = guard = None
+    if aliases:
+        assert api is not None
+        original_template, outbound_url, _ = _xray_from_api(api)
+        translated_template = retag_template(original_template, aliases)
+        if role == "transit":
+            assert transit is not None
+            guard = revise_xray_template(
+                original_template, with_transit_block(original_template, [*transit.tags, *aliases.values()]),
+            )
+            check_xray(directory, guard)
+        if role != "none":
+            check_xray(directory, translated_template)
+
     panel, subscription = desired["panel_domain"], desired["subscription_domain"]
     domains = [panel, subscription, *(item["origin"] for item in next_cdns.values())]
+    if caddy and role == "transit" and "domain" in desired:
+        domains.append(desired["domain"])
     check_dns(domains)
-    caddy = desired["https"] == "caddy"
+    if not is_local_reality(desired) and (changed & REALITY_SNI_KEYS) and (desired["reality"] or desired["direct_xhttp"]):
+        check_external_target_loop(desired, require_resolution=True)
+        if role == "transit":
+            names = reality_sni_names(desired)
+            target = reality_target_address(desired)
+            if len(report_probes(probe(name, target) for name in names)) != len(names):
+                raise ValueError("A configured REALITY SNI failed its TLS check.")
     web_changed = bool(changed & {"panel_domain", "subscription_domain"})
     certificate_changed = not caddy and (web_changed or "email" in changed)
-    caddyfile = directory / "caddy-config" / "Caddyfile"
-    new_caddyfile = render_caddy(desired).encode() if caddy else b""
-    caddy_changed = caddy and caddyfile.read_bytes() != new_caddyfile
     backup = backup_installation(directory)
     db_touched = False
     caddy_touched = False
@@ -229,8 +322,27 @@ def apply_config(
         nonlocal db_touched
         db_touched = True
 
+    def validate_caddy_bytes(content: bytes) -> None:
+        new_config = caddyfile.with_name("candidate.Caddyfile")
+        try:
+            atomic_write(new_config, content, 0o644)
+            compose(
+                directory,
+                "exec",
+                "-T",
+                "caddy",
+                "caddy",
+                "validate",
+                "--adapter",
+                "caddyfile",
+                "--config",
+                "/etc/caddy/candidate.Caddyfile",
+            )
+        finally:
+            new_config.unlink(missing_ok=True)
+
     try:
-        if transit and (transit.transition or transit.update.changes_settings):
+        if transit and not aliases and (transit.transition or transit.update.changes_settings):
             assert api is not None
             try:
                 role_update = apply_transit(directory, api, transit, before_write=mark_database_write)
@@ -245,36 +357,64 @@ def apply_config(
             raise pending_timeout
         if certificate_changed:
             issue_certificate(directory, panel, subscription, desired["email"])
+        staging_caddyfile = b""
+        if need_local_stage:
+            staging_caddyfile = render_caddy(
+                current, staging_local_target=(desired["domain"], desired["reality_local_target_port"]),
+            ).encode()
+            validate_caddy_bytes(staging_caddyfile)
         if caddy_changed:
-            new_config = caddyfile.with_name("candidate.Caddyfile")
-            try:
-                atomic_write(new_config, new_caddyfile, 0o644)
-                compose(
-                    directory,
-                    "exec",
-                    "-T",
-                    "caddy",
-                    "caddy",
-                    "validate",
-                    "--adapter",
-                    "caddyfile",
-                    "--config",
-                    "/etc/caddy/candidate.Caddyfile",
-                )
-            finally:
-                new_config.unlink(missing_ok=True)
+            validate_caddy_bytes(new_caddyfile)
+        if need_local_stage:
+            atomic_write(caddyfile, staging_caddyfile, 0o644)
+            caddy_touched = True
+            _reload_caddy(directory)
+            verify_local_reality_target(desired["domain"], desired["reality_local_target_port"], directory / "www")
         if api and (changes or added):
+            if guard is not None:
+                assert original_template is not None and transit is not None
+                write_xray(api, original_template, guard, outbound_url, before_write=mark_database_write)
+                verify_blocked(api, transit.tags)
             for inbound in changes:
-                db_touched = True
-                api.call(f"panel/api/inbounds/update/{inbound['id']}", inbound)
+                mark_database_write()
+                api.call(f"panel/api/inbounds/update/{inbound['id']}", inbound, sensitive=True, write=True)
             for port in sorted(added):
-                db_touched = True
-                api.call("panel/api/inbounds/add", _cdn(next_cdns[port], desired))
+                mark_database_write()
+                inbound = _cdn(next_cdns[port], desired)
+                inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
+                add_inbound(api, inbound, desired)
             api.call("panel/api/server/restartXrayService", {})
-        if not transit and role_update and (role_update.changes_xray or role_update.changes_settings):
-            db_touched = True
+            observed = {item["id"]: item for item in read_inbounds(api)}
+            for inbound in changes:
+                if any(observed.get(inbound["id"], {}).get(key) != inbound[key] for key in ("tag", "remark")):
+                    raise ValueError(f"3x-ui did not retain the inbound tag or remark for ID {inbound['id']}.")
+        if aliases:
+            assert api is not None and original_template is not None and translated_template is not None
+            runtime, _, _ = _xray_from_api(api)
+            if guard is not None:
+                assert transit is not None
+                verify_blocked(api, [aliases.get(tag, tag) for tag in transit.tags])
+            write_xray(api, runtime, translated_template, outbound_url, before_write=mark_database_write)
+            previous = read_role_state(directory, role)
+            if previous:
+                write_role_state(directory, retag_role_state(previous, original_template, translated_template))
+            if transit is not None:
+                transit = prepare_transit(directory, desired, inputs, api, force=force_role_conflicts)
+                role_update = apply_transit(directory, api, transit, before_write=mark_database_write)
+            elif role_update is not None:
+                role_update = prepare_role(directory, desired, inputs, api, force=force_role_conflicts)
+        if node_changes:
             assert api is not None
-            write_role(directory, api, role_update)
+            apply_nodes(api, node_updates, before_write=mark_database_write)
+            host_changes.extend(panel_host_changes(api, desired))
+        if host_changes:
+            assert api is not None
+            for host in host_changes:
+                mark_database_write()
+                write_host(api, host)
+        if not transit and role_update and (role_update.changes_xray or role_update.changes_settings):
+            assert api is not None
+            write_role(directory, api, role_update, before_write=mark_database_write)
         if web_changed:
             compose(directory, "stop", "panel")
             db_touched = True
@@ -285,7 +425,6 @@ def apply_config(
                 subscription,
                 desired["subscription_port"],
                 tls_at_panel=not caddy,
-                subscription_enabled=None,
             )
             compose(directory, "up", "-d", "--no-deps", "panel")
         if caddy_changed:
@@ -293,18 +432,30 @@ def apply_config(
             caddy_touched = True
             _reload_caddy(directory)
         _panel_health(directory, desired)
+        if aliases:
+            renamed = set(aliases.values())
+            running = {inbound["tag"] for inbound in changes if inbound.get("enable") and inbound["tag"] in renamed}
+            verify_running_inbounds(directory, running, set(aliases) | (renamed - running))
         if certificate_changed:
             install_renewal_timer(directory, panel)
-        if changed:
+        if changed or aliases:
             configuration_touched = True
-            atomic_write(directory / "config.yml", yaml.safe_dump(dict(desired), sort_keys=False).encode(), 0o600)
+            persisted = dict(desired) | saved_tags
+            atomic_write(directory / "config.yml", yaml.safe_dump(persisted, sort_keys=False).encode(), 0o600)
         if role_update:
             finish_role(directory, desired, role_update)
+        if provision_exit:
+            assert api is not None
+            if web_changed:
+                api = _login(directory, desired, auth, interactive=interactive)
+            if exit_client is None or web_changed:
+                exit_client = prepare_exit_client(api, directory, dict(desired) | saved_tags)
+            exit_client.apply(api, before_write=mark_database_write)
     except (OSError, ValueError, subprocess.CalledProcessError, KeyboardInterrupt) as failure:
         if failure is pending_timeout:
             raise
         try:
-            if role_update and (db_touched or caddy_touched or configuration_touched):
+            if role_update and (db_touched or configuration_touched):
                 compose(directory, "stop", "panel")
                 restore_snapshot(directory, backup)
                 if caddy_touched:
@@ -314,21 +465,20 @@ def apply_config(
                 if role != "none":
                     verify_restored_xray(directory, role)
                 print(f"Previous installation restored. Backup: {backup}.")
-            elif not role_update:
-                if db_touched:
-                    compose(directory, "stop", "panel")
-                    restore_snapshot(directory, backup)
-                    if caddy_touched:
-                        _reload_caddy(directory)
-                    compose(directory, "up", "-d", "--no-deps", "panel")
-                    _panel_health(directory, current)
-                elif caddy_touched:
-                    # Only Caddy changed: keep the running panel and its database.
-                    atomic_write(caddyfile, (backup / "Caddyfile").read_bytes(), 0o644)
+            elif caddy_touched and not db_touched and not configuration_touched:
+                # Only Caddy changed: keep the running panel and its database.
+                atomic_write(caddyfile, (backup / "Caddyfile").read_bytes(), 0o644)
+                _reload_caddy(directory)
+                _panel_health(directory, current)
+                print(f"Previous installation restored. Backup: {backup}.")
+            elif not role_update and db_touched:
+                compose(directory, "stop", "panel")
+                restore_snapshot(directory, backup)
+                if caddy_touched:
                     _reload_caddy(directory)
-                    _panel_health(directory, current)
-                if db_touched or caddy_touched:
-                    print(f"Previous installation restored. Backup: {backup}.")
+                compose(directory, "up", "-d", "--no-deps", "panel")
+                _panel_health(directory, current)
+                print(f"Previous installation restored. Backup: {backup}.")
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             # The operator needs both the original failure and the reason the rollback stopped.
             applied = str(failure).rstrip(".") or type(failure).__name__
