@@ -24,6 +24,7 @@ SYSTEM_RULES = (
     {"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"},
 )
 ROLE_STRATEGIES = {"transit": "IPOnDemand", "exit": "IPIfNonMatch"}
+EXIT_DIRECT_DOMAIN_STRATEGY = "ForceIPv4v6"
 MASK = "[redacted]"
 TRANSIT_BLOCK_TAG = "easy-3x-ui-transit-block"
 TRANSIT_ROUTE_TAG = "easy-3x-ui-transit-route"
@@ -319,6 +320,26 @@ def _check_targets(
             raise ValueError("A routing rule references an unknown balancerTag.")
 
 
+def _exit_direct_outbound(outbound: Mapping[str, Any]) -> dict[str, Any]:
+    if outbound.get("tag") != "direct" or outbound.get("protocol") != "freedom":
+        raise ValueError("The exit role requires a freedom direct outbound.")
+    updated = deepcopy(dict(outbound))
+    stream = updated.get("streamSettings")
+    if stream is None:
+        stream = {}
+    elif not isinstance(stream, dict):
+        raise ValueError("The exit direct outbound must use an object in streamSettings.")
+    sockopt = stream.get("sockopt")
+    if sockopt is None:
+        sockopt = {}
+    elif not isinstance(sockopt, dict):
+        raise ValueError("The exit direct outbound must use an object in streamSettings.sockopt.")
+    sockopt["domainStrategy"] = EXIT_DIRECT_DOMAIN_STRATEGY
+    stream["sockopt"] = sockopt
+    updated["streamSettings"] = stream
+    return updated
+
+
 def build_xray_template(
     base: Mapping[str, Any],
     config: Mapping[str, Any],
@@ -384,6 +405,8 @@ def build_xray_template(
             terminal = [{"type": "field", "inboundTag": list(client_tags), "balancerTag": "proxy"}]
     elif not template.get("outbounds") or template["outbounds"][0].get("tag") != "direct":
         raise ValueError("The exit role requires direct as the first Xray outbound.")
+    else:
+        template["outbounds"][0] = _exit_direct_outbound(template["outbounds"][0])
     if terminal:
         conditions = _rule_conditions(terminal[0])
         matches = [

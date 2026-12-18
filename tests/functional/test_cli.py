@@ -127,6 +127,22 @@ class CliTests(TestCase):
         for path, content in originals.items():
             self.assertEqual(path.read_bytes(), content)
 
+        self.config.write_text(yaml.safe_dump({
+            "role": "exit", "domain": "en1.example.org", "email": "ops@example.org",
+            "install_dir": str(destination),
+        }), encoding="utf-8")
+        exit_preview = self.run_cli(launcher, "render")
+        self.assertEqual(exit_preview.returncode, 0, exit_preview.stderr)
+        exit_template = json.loads(exit_preview.stdout)
+        self.assertEqual(
+            exit_template["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIPv4v6",
+        )
+        self.config.write_text(yaml.safe_dump({
+            "role": "transit", "domain": "example.org", "email": "ops@example.org",
+            "install_dir": str(destination), "transit": {"outbound_files": [str(outbound)]},
+        }), encoding="utf-8")
+
         outbound.write_text('{"settings": "' + secret, encoding="utf-8")
         for action in ("validate", "render"):
             failed = self.run_cli(launcher, action)

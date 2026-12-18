@@ -541,6 +541,10 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(result["xraySetting"]["routing"]["rules"][-1], manual)
         self.assertIn(disabled, result["xraySetting"]["routing"]["rules"])
         self.assertEqual(result["xraySetting"]["outbounds"][0]["tag"], "direct")
+        self.assertEqual(
+            result["xraySetting"]["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIPv4v6",
+        )
         self.assertEqual(result["xraySetting"]["outbounds"][-1]["tag"], "kz")
         self.assertEqual(state["role"], "exit")
         for domain, target in (("blocked.example.org", "blocked"), ("unmatched.example.org", "kz")):

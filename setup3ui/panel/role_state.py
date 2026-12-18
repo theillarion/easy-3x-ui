@@ -28,6 +28,7 @@ STATE_VERSION = 1
 RULE_PREFIX = "routing/rules/"
 RULE_ORDER = "routing/ruleOrder"
 DOMAIN_STRATEGY = "routing/domainStrategy"
+DIRECT_DOMAIN_STRATEGY = "outbounds/direct/streamSettings/sockopt/domainStrategy"
 STATE_KEYS = ("files", "objects")
 ORDER_KEYS = ("manualOrder", "borrowedRules")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -211,6 +212,16 @@ def _fingerprints(objects: Mapping[str, Any]) -> dict[str, str]:
     return {key: rule_digest({"value": value}) for key, value in objects.items()}
 
 
+def _direct_domain_strategy(template: Mapping[str, Any]) -> Any:
+    for outbound in template.get("outbounds", []):
+        if isinstance(outbound, dict) and outbound.get("tag") == "direct":
+            stream = outbound.get("streamSettings")
+            if isinstance(stream, dict) and isinstance(stream.get("sockopt"), dict):
+                return stream["sockopt"].get("domainStrategy")
+            return None
+    return None
+
+
 def _transit_identity(prefix: str, tag: str) -> str:
     return prefix + rule_digest({"tag": tag})
 
@@ -380,6 +391,10 @@ def plan_role(
                 if key in owned or key in transit_keys
             })
             _remove_owned_transit_objects(desired_template, owned)
+        else:
+            current_direct_strategy = _direct_domain_strategy(template)
+            if current_direct_strategy is not None or DIRECT_DOMAIN_STRATEGY in owned:
+                before[DIRECT_DOMAIN_STRATEGY] = current_direct_strategy
         before.update({key: value for key, value in dns_before.items() if key in dns_after or key in owned})
         for key in owned.keys() - dns_after.keys():
             if key.startswith("dns/"):
@@ -403,6 +418,8 @@ def plan_role(
         after.update({key: rule for key, rule in final_rules.items() if key in keys})
         after[RULE_ORDER] = [key for key in final_rules if key in keys]
         after[DOMAIN_STRATEGY] = desired_template["routing"]["domainStrategy"]
+        if role == "exit":
+            after[DIRECT_DOMAIN_STRATEGY] = _direct_domain_strategy(desired_template)
         after.update(dns_after)
 
     if not (fresh or force):

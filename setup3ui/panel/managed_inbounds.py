@@ -19,9 +19,10 @@ def read_inbounds(api: PanelAPI) -> list[dict[str, Any]]:
         raise ValueError("3x-ui did not return its inbounds.")
     items = deepcopy(items)
     for item in items:
-        stream = item.get("streamSettings")
-        if isinstance(stream, str):
-            item["streamSettings"] = json.loads(stream or "{}")
+        for field in ("streamSettings", "sniffing"):
+            value = item.get(field)
+            if isinstance(value, str):
+                item[field] = json.loads(value or "{}")
     return items
 
 

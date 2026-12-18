@@ -172,7 +172,9 @@ class RoleTests(TestCase):
         result = build_xray_template(self.base, config, inputs, (), previously_managed={rule_digest(old)})
         self.assertEqual(result["routing"]["rules"], [*standard, new, second, MANUAL])
         self.assertEqual(result["routing"]["domainStrategy"], "IPIfNonMatch")
-        self.assertEqual(result["outbounds"], self.base["outbounds"])
+        expected_outbounds = deepcopy(self.base["outbounds"])
+        expected_outbounds[0]["streamSettings"] = {"sockopt": {"domainStrategy": "ForceIPv4v6"}}
+        self.assertEqual(result["outbounds"], expected_outbounds)
         for key in ("inbounds", "api", "stats", "policy", "log"):
             self.assertEqual(result[key], self.base[key])
         self.assertEqual(result["fakedns"], self.base["fakedns"])
@@ -433,3 +435,38 @@ class RoleTests(TestCase):
                 plan_role(config, inputs, self.base, current_settings | {"subJsonPath": path}, {}, fresh=True)
         self.assertTrue(setting_matches("subJsonDns", '{"servers" : ["192.0.2.53"] }', '{"servers":["192.0.2.53"]}'))
         self.assertFalse(setting_matches("subJsonDns", "{", '{"servers":[]}'))
+
+    def test_exit_direct_force_ipv4v6_and_drift_detection(self) -> None:
+        config = self.config("exit")
+        inputs = load_role_inputs(config)
+        # Seamless upgrade from an existing exit direct without sockopt.domainStrategy.
+        existing_exit = deepcopy(self.base)
+        existing_exit["routing"]["domainStrategy"] = "IPIfNonMatch"
+        plan = plan_role(config, inputs, existing_exit, {"subEnable": True}, {}, fresh=False)
+        self.assertEqual(
+            plan.template["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIPv4v6",
+        )
+        self.assertEqual(
+            plan.template["outbounds"][0]["settings"]["finalRules"],
+            self.base["outbounds"][0]["settings"]["finalRules"],
+        )
+        # Drift conflict if direct already had a custom domainStrategy before apply.
+        customized = deepcopy(existing_exit)
+        customized["outbounds"][0]["streamSettings"] = {"sockopt": {"domainStrategy": "UseIPv6"}}
+        with self.assertRaisesRegex(ValueError, "outbounds/direct/streamSettings/sockopt/domainStrategy"):
+            plan_role(config, inputs, customized, {"subEnable": True}, {}, fresh=False)
+        forced = plan_role(config, inputs, customized, {"subEnable": True}, {}, force=True)
+        self.assertEqual(forced.template["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"], "ForceIPv4v6")
+        # Idempotent on re-run and detects post-apply edit.
+        clean = plan_role(config, inputs, plan.template, {"subEnable": True}, plan.state)
+        self.assertEqual(clean.template["outbounds"][0], plan.template["outbounds"][0])
+        drifted = deepcopy(plan.template)
+        drifted["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"] = "AsIs"
+        with self.assertRaisesRegex(ValueError, "outbounds/direct/streamSettings/sockopt/domainStrategy"):
+            plan_role(config, inputs, drifted, {"subEnable": True}, plan.state)
+        # Rejects non-freedom direct outbound.
+        bad = deepcopy(self.base)
+        bad["outbounds"][0]["protocol"] = "blackhole"
+        with self.assertRaisesRegex(ValueError, "freedom direct outbound"):
+            build_xray_template(bad, config, inputs, ())

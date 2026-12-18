@@ -79,6 +79,19 @@ def _template(
     return data
 
 
+def _apply_role_sniffing(inbound: dict[str, Any], config: Mapping[str, Any]) -> None:
+    if config.get("role") != "exit":
+        return
+    sniffing = inbound.get("sniffing")
+    if not isinstance(sniffing, dict):
+        sniffing = {}
+    if not isinstance(sniffing.get("destOverride"), list) or not sniffing["destOverride"]:
+        sniffing["destOverride"] = ["http", "tls", "quic"]
+    sniffing["enabled"] = True
+    sniffing["routeOnly"] = False
+    inbound["sniffing"] = sniffing
+
+
 def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str, Any]:
     name = "direct_xhttp" if xhttp else "reality"
     inbound = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
@@ -123,6 +136,7 @@ def _reality(image: str, config: Mapping[str, Any], *, xhttp: bool) -> dict[str,
         listen="127.0.0.1" if use_caddy and not xhttp else "",
         port=port,
     )
+    _apply_role_sniffing(inbound, config)
     return inbound
 
 
@@ -143,6 +157,7 @@ def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any
     if "remark" in backend:
         inbound["remark"] = backend["remark"]
     proxy["remark"] = host_remark(backend["edge"])
+    _apply_role_sniffing(inbound, config)
     return inbound
 
 

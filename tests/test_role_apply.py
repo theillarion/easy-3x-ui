@@ -678,3 +678,16 @@ class RoleApplyTest(TestCase):
                         self.assertNotIn("not-accepted.example.org", settings(self.db)["xrayTemplateConfig"])
                         self.assertEqual(self.state_path.read_bytes(), old_state)
         self.assertEqual(connection.request.call_count, 2)
+
+    def test_runtime_matches_checks_exit_direct_domain_strategy(self) -> None:
+        config = self.config("exit")
+        self.fresh(config)
+        expected = role_apply._without_xray_revision(self.api.template)
+        actual = deepcopy(expected)
+        reported = {
+            "rules": [{"ruleTag": rule.get("ruleTag", ""), "tag": rule.get("outboundTag", "")}
+                      for rule in expected["routing"]["rules"]],
+        }
+        self.assertTrue(role_apply._runtime_matches(expected, actual, reported, role="exit"))
+        actual["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"] = "AsIs"
+        self.assertFalse(role_apply._runtime_matches(expected, actual, reported, role="exit"))

@@ -79,7 +79,9 @@ sudo setup-3x-ui node remove --name RU1 --yes
 
 При чистой установке, повторном применении и сбросе `panel` список `panel_nodes` обрабатывается перед `subscription_hosts`. При восстановлении SQLite используются узлы из бэкапа. Команды `node add`, `node replace` и `node remove` запрашивают учётные данные центральной панели или читают их из `--config`, как `client add`.
 
-## Служебный клиент роли exit
+## Служебный клиент и исходящий трафик роли exit
+
+Для роли `exit` установщик фиксирует стратегию `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` на выходе `direct` (`freedom`) с dual-stack `dns.json` и выставляет `sniffing.routeOnly: false` на всех управляемых инбаундах роли `exit`, чтобы запросы по доменам и literal IPv6 с SNI уходили в интернет по IPv4 при сохранении доступа к IPv6-only ресурсам.
 
 При чистой установке, повторном применении YAML и сбросе профиля `exit` установщик использует следующие параметры.
 

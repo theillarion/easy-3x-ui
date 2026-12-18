@@ -2,7 +2,7 @@
 
 **ID** F-003
 
-**Статус** Идея
+**Статус** Готово
 
 ## Проблема
 
@@ -20,15 +20,15 @@
 
 ## Предложение
 
-Реализовать для роли `exit` приоритет IPv4 при исходящих соединениях с сохранением доступа к IPv6-only ресурсам (вариант `ForceIPv4v6` + `sniffing.routeOnly: false`):
+Реализовать для роли `exit` приоритет IPv4 при исходящих соединениях с сохранением доступа к IPv6-only ресурсам (вариант `ForceIPv4v6` + `sniffing.routeOnly: false`; принятые технические решения зафиксированы в [ADR-0001](../../docs/adr/0001-exit-direct-ipv4-priority.md)):
 
 1. **Стратегия `ForceIPv4v6` для выхода `direct` на роли `exit`:**
-   - Управлять стратегией разрешения доменов для `direct` (`freedom`) на роли `exit`, выставляя `ForceIPv4v6` при сохранении `finalRules` (блокировка `geoip:private`) и инварианта «`direct` — первый outbound».
+   - Жёстко фиксировать стратегию `ForceIPv4v6` для `direct` (`freedom`) на роли `exit` в коде роли без отдельного YAML-параметра через подтверждённое на `Xray 26.11.9` (`3x-ui 3.12.0`) каноничное поле `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` (без предупреждений миграции/устаревания, в отличие от `outbound.targetStrategy` и `freedom.settings.domainStrategy`), сохраняя `finalRules` (блокировка `geoip:private`) и инвариант «`direct` — первый outbound».
    - Оставить `exit/dns.json` dual-stack (`UseIP`), чтобы все dual-stack домены (YouTube, Google, Gemini/Antigravity, OpenAI, Claude и др.) всегда резолвились и шли по IPv4, а редкие IPv6-only сайты продолжали открываться через fallback на IPv6 (без отката на системный DNS).
    - Встроить управление стратегией `direct` в жизненный цикл роли `exit` ([roles.py](../../setup3ui/panel/roles.py), [role_state.py](../../setup3ui/panel/role_state.py), [role_apply.py](../../setup3ui/deploy/role_apply.py)): отображение в `render`, отслеживание drift в `role-state.json` и `--force-role-conflicts`, проверку реальным Xray (`check_xray`), проверку работающего ядра (`verify_running_xray`) и штатный откат.
 
-2. **`sniffing.routeOnly: false` на инбаундах роли `exit`:**
-   - Для инбаундов роли `exit` (`TCP REALITY`, `Direct XHTTP REALITY`; CDN-шаблоны [selectel.json](../../setup3ui/assets/templates/selectel.json) и [yandex.json](../../setup3ui/assets/templates/yandex.json) уже не задают `routeOnly`, что эквивалентно `false`) выставлять `sniffing.routeOnly: false` при сохранении `enabled: true` и `destOverride: ["http", "tls", "quic"]`.
+2. **`sniffing.routeOnly: false` на управляемых инбаундах роли `exit`:**
+   - Для всех управляемых установщиком инбаундов роли `exit` (`TCP REALITY`, `Direct XHTTP REALITY`; CDN-шаблоны [selectel.json](../../setup3ui/assets/templates/selectel.json) и [yandex.json](../../setup3ui/assets/templates/yandex.json) уже не задают `routeOnly`, что эквивалентно `false`) выставлять `sniffing.routeOnly: false` при сохранении `enabled: true` и `destOverride: ["http", "tls", "quic"]`. Ручные инбаунды, созданные в GUI 3x-ui, не изменяются.
    - При получении literal IPv6 с TLS/HTTP/QUIC SNI Xray подменит цель на домен, после чего `direct` с `ForceIPv4v6` перерезолвит его в IPv4 (а для IPv6-only домена выполнит fallback на IPv6).
    - При чистой установке задавать `routeOnly: false` на создаваемых инбаундах `exit` ([inbounds.py](../../setup3ui/panel/inbounds.py)); при повторном применении (`install --config`) на действующем `exit` — обновлять `sniffing.routeOnly` на месте без пересоздания инбаундов и без потери ID, тегов, ключей REALITY, `shortId`, путей XHTTP, клиентов и привязок, с резервной копией и откатом.
    - Защита от SSRF сохраняется за счёт правила `geoip:private → blocked` в `routing` и `finalRules` в `direct`.
@@ -52,6 +52,4 @@
 
 ## Открытые вопросы
 
-- Подтвердить на бинарнике Xray из образа 3x-ui v3.11.0 точное поддерживаемое поле стратегии для `freedom` (`targetStrategy` vs `streamSettings.sockopt.domainStrategy`).
-- Определить, выносить ли стратегию `direct` в явный параметр YAML (например, `exit_direct_strategy`) или фиксировать её в профиле/пресете роли `exit`.
-- Определить, обновлять ли при повторном применении на `exit` `sniffing.routeOnly` только у управляемых инбаундов или также у пользовательских инбаундов, добавленных вручную в GUI 3x-ui.
+Нет.

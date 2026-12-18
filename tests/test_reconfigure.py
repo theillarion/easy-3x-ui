@@ -543,3 +543,81 @@ class ReconfigureTests(TestCase):
         loop_check.assert_called_once_with(ext_cfg, require_resolution=True)
         self.assertIn("\nru1.example.org {", self.caddyfile.read_text(encoding="utf-8"))
         self.assertNotIn("127.0.0.1:9443", self.caddyfile.read_text(encoding="utf-8"))
+
+    def test_reconfigure_exit_updates_sniffing_route_only_in_place(self) -> None:
+        import shutil
+        from setup3ui import ASSETS
+        shutil.copytree(ASSETS / "roles", self.root / "roles")
+        shutil.copytree(ASSETS / "presets", self.root / "presets")
+        exit_cfg = validate_config({
+            "role": "exit", "https": "caddy", "domain": "en1.example.org", "email": "ops@example.org",
+            "reality": True, "direct_xhttp": True, "install_dir": str(self.root),
+            "reality_sni": ["www.microsoft.com"], "exit_client": False,
+        })
+        self.config.write_text(yaml.safe_dump(exit_cfg), encoding="utf-8")
+        (self.backup / "config.yml").write_text(self.config.read_text(), encoding="utf-8")
+        entries = [
+            {
+                "id": 1, "tag": "in-8444-tcp", "remark": exit_cfg["reality_remark"], "protocol": "vless", "port": 8444, "enable": True,
+                "sniffing": json.dumps({"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}),
+                "settings": {"clients": [{"id": "c1-uuid", "email": "c1"}]},
+                "streamSettings": json.dumps({
+                    "network": "tcp", "security": "reality",
+                    "realitySettings": {"privateKey": "k1", "shortIds": ["s1"], "serverNames": ["www.microsoft.com"], "target": "www.microsoft.com:443", "settings": {"serverName": "www.microsoft.com"}},
+                    "externalProxy": [{"dest": "en1.example.org", "port": 443}],
+                }),
+            },
+            {
+                "id": 2, "tag": "in-8443-xhttp", "remark": exit_cfg["direct_xhttp_remark"], "protocol": "vless", "port": 8443, "enable": True,
+                "sniffing": json.dumps({"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True}),
+                "settings": {"clients": [{"id": "c2-uuid", "email": "c2"}]},
+                "streamSettings": json.dumps({
+                    "network": "xhttp", "security": "reality",
+                    "realitySettings": {"privateKey": "k2", "shortIds": ["s2"], "serverNames": ["www.microsoft.com"], "target": "www.microsoft.com:443", "settings": {"serverName": "www.microsoft.com"}},
+                    "xhttpSettings": {"path": "/"},
+                }),
+            },
+            {
+                "id": 99, "tag": "manual-gui", "remark": "Manual", "protocol": "vless", "port": 12345, "enable": True,
+                "sniffing": json.dumps({"enabled": True, "destOverride": ["http"], "routeOnly": True}),
+                "settings": {"clients": []},
+                "streamSettings": json.dumps({"network": "tcp", "security": "none"}),
+            },
+        ]
+        api = self.login.return_value
+
+        def fake_api(endpoint, *_a, **_k):
+            if endpoint == "panel/api/hosts/byInbound/2":
+                return [{"hosts": ["en1.example.org"], "port": 8443, "remark": "en1", "security": "same", "isDisabled": False, "muxParams": '{"enabled":false}'}]
+            if endpoint == "panel/api/hosts/byInbound/1":
+                return [{"hosts": ["en1.example.org"], "port": 443, "remark": "en1", "security": "same", "isDisabled": False}]
+            if endpoint == "panel/api/inbounds/list":
+                return entries
+            if endpoint.startswith("panel/api/inbounds/update/"):
+                inbound_id = int(endpoint.rsplit("/", 1)[-1])
+                updated = _a[0]
+                for idx, item in enumerate(entries):
+                    if item["id"] == inbound_id:
+                        entries[idx] = updated
+            return {}
+
+        api.call.side_effect = fake_api
+        fake_update = type("U", (), {"changes_xray": False, "changes_settings": False, "previous": {"role": "exit"}, "plan": type("P", (), {"state": {"role": "exit"}, "template": {}})()})()
+        with patch.object(reconfigure, "prepare_role", return_value=fake_update), patch.object(reconfigure, "finish_role"):
+            reconfigure.apply_config(self.root, exit_cfg, exit_cfg, {}, interactive=False)
+        updates = [c.args[0] for c in api.call.call_args_list if c.args[0].startswith("panel/api/inbounds/update/")]
+        self.assertEqual(updates, ["panel/api/inbounds/update/1", "panel/api/inbounds/update/2"])
+        self.assertFalse(entries[0]["sniffing"]["routeOnly"])
+        self.assertFalse(entries[1]["sniffing"]["routeOnly"])
+        self.assertTrue(json.loads(entries[2]["sniffing"])["routeOnly"])
+        self.assertEqual(entries[0]["settings"]["clients"], [{"id": "c1-uuid", "email": "c1"}])
+
+        # Second run is idempotent with no inbound updates.
+        api.call.reset_mock()
+        with (
+            patch.object(reconfigure, "prepare_role", return_value=fake_update),
+            patch.object(reconfigure, "finish_role"),
+            patch.object(reconfigure, "verify_running_xray"),
+        ):
+            reconfigure.apply_config(self.root, exit_cfg, exit_cfg, {}, interactive=False)
+        self.assertFalse(any(c.args[0].startswith("panel/api/inbounds/update/") for c in api.call.call_args_list))

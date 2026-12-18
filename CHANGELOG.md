@@ -16,6 +16,10 @@
 
 ## [Unreleased]
 
+### Изменено
+
+- Для роли `exit` выход `direct` (`freedom`) использует `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` при dual-stack `dns.json`, а управляемые инбаунды роли `exit` получают `sniffing.routeOnly: false` при установке и повторном применении (`F-003`).
+
 ## [0.5.0] - 2026-12-18
 
 ### Добавлено

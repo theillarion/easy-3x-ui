@@ -169,6 +169,26 @@ class InboundTemplateTests(TestCase):
             inbound["streamSettings"]["xhttpSettings"]["path"], "/media/new"
         )
 
+    def test_exit_role_sets_route_only_false_while_transit_keeps_true(self) -> None:
+        exit_cfg = validate_config(self.config | {"role": "exit"})
+        transit_cfg = validate_config(
+            self.config | {"role": "transit", "transit": {"allow_pending_exits": True}}
+        )
+        with redirect_stdout(StringIO()):
+            inbounds.create_inbounds(self.api, exit_cfg, "fixture")
+        exit_calls = [call.args[1] for call in self.api.call.call_args_list if call.args[0] == "panel/api/inbounds/add"]
+        self.assertEqual(len(exit_calls), 2)
+        for item in exit_calls:
+            self.assertEqual(item["sniffing"], {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": False})
+
+        self.api.call.reset_mock()
+        with redirect_stdout(StringIO()):
+            inbounds.create_inbounds(self.api, transit_cfg, "fixture")
+        transit_calls = [call.args[1] for call in self.api.call.call_args_list if call.args[0] == "panel/api/inbounds/add"]
+        self.assertEqual(len(transit_calls), 2)
+        for item in transit_calls:
+            self.assertTrue(item["sniffing"]["routeOnly"])
+
     def test_multiple_backends_from_one_provider_get_distinct_listener_port_tags(
         self,
     ) -> None:

@@ -252,8 +252,14 @@ def _runtime_matches(
     if live != configured:
         return False
     running_outbounds = actual["outbounds"]
-    if role == "exit" and (not running_outbounds or running_outbounds[0].get("tag") != "direct"):
-        return False
+    if role == "exit":
+        if not running_outbounds or running_outbounds[0].get("tag") != "direct":
+            return False
+        expected_direct = next((item for item in template.get("outbounds", []) if item.get("tag") == "direct"), {})
+        expected_strategy = ((expected_direct.get("streamSettings") or {}).get("sockopt") or {}).get("domainStrategy")
+        actual_strategy = ((running_outbounds[0].get("streamSettings") or {}).get("sockopt") or {}).get("domainStrategy")
+        if expected_strategy is not None and actual_strategy != expected_strategy:
+            return False
     if role == "transit":
         desired_by_tag = {item["tag"]: item for item in template["outbounds"] if item.get("tag")}
         actual_by_tag = {item["tag"]: item for item in running_outbounds if item.get("tag")}

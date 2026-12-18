@@ -77,6 +77,17 @@ def _edit_reality(inbound: dict[str, Any], desired: Mapping[str, Any], *, is_xht
             proxies[0].update(dest=desired["reality_address"], remark=host_remark(desired["reality_address"]))
 
 
+def _ensure_exit_sniffing(inbound: dict[str, Any]) -> None:
+    sniffing = inbound.get("sniffing")
+    if not isinstance(sniffing, dict):
+        sniffing = {}
+    if not isinstance(sniffing.get("destOverride"), list) or not sniffing["destOverride"]:
+        sniffing["destOverride"] = ["http", "tls", "quic"]
+    sniffing["enabled"] = True
+    sniffing["routeOnly"] = False
+    inbound["sniffing"] = sniffing
+
+
 def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
     stream = inbound["streamSettings"]
     if stream.get("network") != "xhttp" or stream.get("security") != "none":
@@ -209,6 +220,8 @@ def apply_config(
             transport_keys = TRANSPORT_KEYS - ({"reality_address"} if xhttp else {"direct_xhttp_path"})
             if changed & transport_keys:
                 _edit_reality(inbound, desired, is_xhttp=xhttp)
+            if role == "exit":
+                _ensure_exit_sniffing(inbound)
             remark = desired.get(f"{name}_remark", inbound["remark"])
             inbound["remark"] = inbound_remark(desired, remark, flags)
             tag = desired.get(f"{name}_tag", default_reality_tag(desired, xhttp=xhttp))
@@ -234,6 +247,8 @@ def apply_config(
             template = _cdn(backend, desired)
             if any(previous_cdns[port].get(key) != backend.get(key) for key in ("path", "edge", "remark")):
                 _sync_cdn(inbound, backend)
+            if role == "exit":
+                _ensure_exit_sniffing(inbound)
             inbound["remark"] = inbound_remark(desired, backend.get("remark", inbound["remark"]), flags)
             plan_inbound(inbound, previous, template["tag"])
             if previous_cdns[port]["edge"] == backend["edge"]:
@@ -386,8 +401,11 @@ def apply_config(
             api.call("panel/api/server/restartXrayService", {})
             observed = {item["id"]: item for item in read_inbounds(api)}
             for inbound in changes:
-                if any(observed.get(inbound["id"], {}).get(key) != inbound[key] for key in ("tag", "remark")):
+                current_item = observed.get(inbound["id"], {})
+                if any(current_item.get(key) != inbound[key] for key in ("tag", "remark")):
                     raise ValueError(f"3x-ui did not retain the inbound tag or remark for ID {inbound['id']}.")
+                if role == "exit" and (current_item.get("sniffing") or {}).get("routeOnly") is not False:
+                    raise ValueError(f"3x-ui did not retain sniffing.routeOnly: false for ID {inbound['id']}.")
         if aliases:
             assert api is not None and original_template is not None and translated_template is not None
             runtime, _, _ = _xray_from_api(api)
