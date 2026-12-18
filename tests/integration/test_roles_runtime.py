@@ -351,7 +351,17 @@ class RuntimeRoleTests(TestCase):
             self.certs = self.directory / "certs" / "live" / hostname
             try:
                 config = self.install_role(
-                    role, **(overrides | {"direct_xhttp": True, "direct_xhttp_enabled": True, "direct_xhttp_port": free_port()}),
+                    role,
+                    **(
+                        overrides
+                        | {
+                            "direct_xhttp": True,
+                            "direct_xhttp_enabled": True,
+                            "reality_exclude_from_sub": False,
+                            "direct_xhttp_exclude_from_sub": False,
+                            "direct_xhttp_port": free_port(),
+                        }
+                    ),
                     direct_xhttp_address=hostname, panel_domain=hostname, xui_settings_file=self.xui_file(subEnable=False),
                 )
                 lifecycle._panel_health(self.directory, config)
@@ -724,11 +734,12 @@ class RuntimeRoleTests(TestCase):
             "exit", reality=True, direct_xhttp=True, direct_xhttp_enabled=True,
             reality_port=free_port(), direct_xhttp_port=free_port(),
         )
-        path = self.directory / "outbounds" / "ru1-transit.json"
+        self.assertTrue(config["exit_client"]["name"].startswith("transit-"))
+        path = self.directory / "outbounds" / config["exit_client"]["export_outbound"]
         api = self.api(config)
         inbound_ids = sorted(item["id"] for item in api.call(transit.INBOUNDS))
         service, = api.call("panel/api/clients/list")
-        self.assertEqual(service["email"], "ru1-transit")
+        self.assertEqual(service["email"], config["exit_client"]["name"])
         self.assertEqual(sorted(service["inboundIds"]), inbound_ids)
         outbound = json.loads(path.read_bytes())
         server, = outbound["settings"]["vnext"]
@@ -995,7 +1006,9 @@ class RuntimeRoleTests(TestCase):
             self.certs = node_dir / "certs" / "live" / hostname
             try:
                 node_cfg = self.install_role(
-                    "exit", reality=True, direct_xhttp=True, direct_xhttp_enabled=True, reality_port=shared_tcp_port,
+                    "exit", reality=True, direct_xhttp=True, direct_xhttp_enabled=True,
+                    reality_exclude_from_sub=False, direct_xhttp_exclude_from_sub=False,
+                    reality_port=shared_tcp_port,
                     reality_address=hostname, direct_xhttp_address=hostname,
                     direct_xhttp_port=shared_xhttp_port, panel_domain=hostname,
                     xui_settings_file=self.xui_file(subEnable=False),

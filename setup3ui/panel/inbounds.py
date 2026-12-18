@@ -36,6 +36,11 @@ def host_remark(address: str) -> str:
     return address.split(".", 1)[0]
 
 
+def pinned_host_remark(address: str, slug: str) -> str:
+    """Build a transit-to-exit Host remark such as 'ru1→en1'."""
+    return f"{host_remark(address)}→{slug}"
+
+
 def inbound_remark(
     config: Mapping[str, Any], value: str, flags: dict[str, str], *, flag_host: str | None = None,
 ) -> str:
@@ -119,7 +124,9 @@ def _reality(
     remark: str | None = None,
     tag: str | None = None,
     enable: bool | None = None,
+    exclude_from_sub: bool | None = None,
     listen: str | None = None,
+    proxy_remark: str | None = None,
 ) -> dict[str, Any]:
     name = "direct_xhttp" if xhttp else "reality"
     inbound = _template(name, config, network="xhttp" if xhttp else "tcp", security="reality")
@@ -149,6 +156,11 @@ def _reality(
         else (default_xhttp_port if xhttp else config["reality_backend_port" if use_caddy else "reality_port"])
     )
     effective_enable = enable if enable is not None else (bool(config.get("direct_xhttp_enabled", True)) if xhttp else True)
+    effective_exclude = (
+        exclude_from_sub
+        if exclude_from_sub is not None
+        else bool(config.get("direct_xhttp_exclude_from_sub" if xhttp else "reality_exclude_from_sub", False))
+    )
     effective_listen = (
         listen
         if listen is not None
@@ -169,10 +181,11 @@ def _reality(
     elif use_caddy:
         dest = address if address is not None else config["reality_address"]
         stream["externalProxy"] = [
-            {"dest": dest, "port": 443, "forceTls": "same", "remark": host_remark(dest)}
+            {"dest": dest, "port": 443, "forceTls": "same", "remark": proxy_remark or host_remark(dest)}
         ]
     inbound.update(
         enable=effective_enable,
+        excludeFromSub=effective_exclude,
         remark=remark if remark is not None else config.get(f"{name}_remark", inbound["remark"]),
         tag=tag if tag is not None else config.get(f"{name}_tag", default_reality_tag(config, xhttp=xhttp)),
         listen=effective_listen,
@@ -201,7 +214,9 @@ def _pinned_inbounds(
                     remark=pinned.tcp_remark,
                     tag=pinned.tcp_tag,
                     enable=pinned.tcp_enabled,
+                    exclude_from_sub=pinned.tcp_exclude_from_sub,
                     listen="127.0.0.1",
+                    proxy_remark=pinned_host_remark(config["reality_address"], pinned.slug),
                 ),
                 pinned.exit_address,
             )
@@ -219,6 +234,7 @@ def _pinned_inbounds(
                     remark=pinned.xhttp_remark,
                     tag=pinned.xhttp_tag,
                     enable=pinned.xhttp_enabled,
+                    exclude_from_sub=pinned.xhttp_exclude_from_sub,
                     listen="127.0.0.1",
                 ),
                 pinned.exit_address,
@@ -238,6 +254,7 @@ def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
         address=config["warp_address"],
         remark=config["warp_remark"],
         tag=config.get("warp_tag", default_warp_tag(config)),
+        exclude_from_sub=False,
     )
 
 
@@ -366,10 +383,10 @@ def _hosts(api: PanelAPI, inbound_id: int) -> list[dict[str, Any]]:
 
 def prepare_host(
     api: PanelAPI, inbound_id: int, address: str, port: int, *, xhttp: bool, security: str = "same",
-    previous_address: str | None = None,
+    previous_address: str | None = None, remark: str | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Prepare an idempotent change to a public endpoint on one inbound."""
-    expected = {"remark": host_remark(address), "isDisabled": False}
+    expected = {"remark": remark if remark is not None else host_remark(address), "isDisabled": False}
     if xhttp:
         expected["security"] = "same"
         expected["muxParams"] = '{"enabled":false}'
@@ -408,11 +425,13 @@ def write_host(api: PanelAPI, change: tuple[str, dict[str, Any]]) -> None:
     inbound_id, = body["inboundIds"]
     address, = body["hosts"]
     xhttp = body.get("muxParams") == '{"enabled":false}'
-    if prepare_host(api, inbound_id, address, body["port"], xhttp=xhttp):
+    if prepare_host(api, inbound_id, address, body["port"], xhttp=xhttp, remark=body.get("remark")):
         raise ValueError(f"3x-ui did not retain the Host for inbound {inbound_id}.")
 
 
-def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any]) -> None:
+def add_inbound(
+    api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any], *, host_label: str | None = None,
+) -> None:
     """Create an inbound and publish its direct XHTTP endpoint."""
     created = api.call("panel/api/inbounds/add", inbound, sensitive=True, write=True)
     stream = inbound["streamSettings"]
@@ -421,6 +440,7 @@ def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any
             raise ValueError("3x-ui did not return an ID for the direct XHTTP inbound.")
         change = prepare_host(
             api, created["id"], config["direct_xhttp_address"], config["direct_xhttp_port"], xhttp=True,
+            remark=host_label,
         )
         if change:
             write_host(api, change)
@@ -429,21 +449,28 @@ def add_inbound(api: PanelAPI, inbound: dict[str, Any], config: Mapping[str, Any
 
 def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> None:
     """Create independent inbounds without clients."""
-    inbounds: list[tuple[dict[str, Any], str | None]] = []
+    inbounds: list[tuple[dict[str, Any], str | None, str | None]] = []
     flags: dict[str, str] = {}
     tags = configured_inbound_tags(config)
     if "api" in tags or len(tags) != len(set(tags)):
         raise ValueError("Inbound tags must be unique and cannot use the reserved API tag.")
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
-            inbounds.append((_reality(image, config, xhttp=xhttp), None))
+            inbounds.append((_reality(image, config, xhttp=xhttp), None, None))
     if has_warp_inbound(config):
-        inbounds.append((_warp_reality(image, config), None))
+        inbounds.append((_warp_reality(image, config), None, None))
     for pinned in resolve_pinned_exits(config, strict=True):
-        inbounds.extend(_pinned_inbounds(image, config, pinned))
-    inbounds.extend((_cdn(backend, config), None) for backend in config["cdn"])
-    for inbound, flag_host in inbounds:
+        xhttp_label = (
+            pinned_host_remark(config["direct_xhttp_address"], pinned.slug)
+            if "direct_xhttp_address" in config
+            else None
+        )
+        for inbound, flag_host in _pinned_inbounds(image, config, pinned):
+            is_xhttp = inbound["streamSettings"]["network"] == "xhttp"
+            inbounds.append((inbound, flag_host, xhttp_label if is_xhttp else None))
+    inbounds.extend((_cdn(backend, config), None, None) for backend in config["cdn"])
+    for inbound, flag_host, host_label in inbounds:
         inbound["remark"] = inbound_remark(config, inbound["remark"], flags, flag_host=flag_host)
-        add_inbound(api, inbound, config)
+        add_inbound(api, inbound, config, host_label=host_label)
     if inbounds:
         api.call("panel/api/server/restartXrayService", {})

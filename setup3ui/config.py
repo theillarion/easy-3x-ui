@@ -23,8 +23,10 @@ DEFAULTS = {
     "panel_port": 2053,
     "subscription_port": 2096,
     "reality": False,
+    "reality_exclude_from_sub": False,
     "direct_xhttp": False,
     "direct_xhttp_enabled": True,
+    "direct_xhttp_exclude_from_sub": False,
     "reality_port": 443,
     "reality_backend_port": 8444,
     "direct_xhttp_port": 8443,
@@ -60,15 +62,18 @@ OPTIONAL_FIELDS = {
     "reality_address",
     "reality_target",
     "reality_tag",
+    "reality_exclude_from_sub",
     "direct_xhttp_tag",
     "inbound_templates",
     "reality_remark",
     "direct_xhttp_remark",
     "direct_xhttp_address",
     "direct_xhttp_enabled",
+    "direct_xhttp_exclude_from_sub",
     "direct_xhttp_backend_port",
     "pinned_exits_enabled",
     "pinned_exits_failback_enabled",
+    "pinned_exits_failback_exclude_from_sub",
     "pinned_exits",
     "subscription_hosts",
     "panel_nodes",
@@ -155,9 +160,12 @@ def read_config(
     if installed and isinstance(raw, dict):
         raw.setdefault("nftguard", {"enabled": False})
         if raw.get("role") == "exit":
+            raw.setdefault("reality_exclude_from_sub", False)
             raw.setdefault("direct_xhttp_enabled", True)
+            raw.setdefault("direct_xhttp_exclude_from_sub", False)
         if raw.get("role") == "transit":
             raw.setdefault("pinned_exits_enabled", False)
+            raw.setdefault("pinned_exits_failback_exclude_from_sub", False)
     return validate_config(raw, force, restoring=installed or restoring)
 
 
@@ -191,9 +199,19 @@ def role_defaults(role: str, directory: Path) -> dict[str, Any]:
     profile = role_profile(role, role_asset_root(directory))
     if role in {"transit", "exit"}:
         bundled = role_profile(role, ASSETS)
-        fields = ["reality_remark", "direct_xhttp_remark", "direct_xhttp_enabled"]
+        fields = [
+            "reality_remark",
+            "reality_exclude_from_sub",
+            "direct_xhttp_remark",
+            "direct_xhttp_enabled",
+            "direct_xhttp_exclude_from_sub",
+        ]
         if role == "transit":
-            fields.extend(["pinned_exits_enabled", "pinned_exits_failback_enabled"])
+            fields.extend([
+                "pinned_exits_enabled",
+                "pinned_exits_failback_enabled",
+                "pinned_exits_failback_exclude_from_sub",
+            ])
         if role == "exit":
             fields.extend(["exit_client", "warp", "warp_endpoint", "warp_exit_client"])
         profile = {key: bundled[key] for key in fields if key in bundled} | profile
@@ -232,7 +250,10 @@ def validate_config(
             value = config[field]
             if not isinstance(value, str) or not value.strip() or any(c in value for c in "\0\r\n"):
                 raise ValueError(f"{field} must be a non-empty string.")
-    for field in ("reality", "direct_xhttp", "direct_xhttp_enabled"):
+    for field in (
+        "reality", "direct_xhttp", "direct_xhttp_enabled",
+        "reality_exclude_from_sub", "direct_xhttp_exclude_from_sub",
+    ):
         if type(config[field]) is not bool:
             raise ValueError(f"{field} must be true or false.")
     if "xui_settings_file" in config:
@@ -431,10 +452,13 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
             _absolute_file(config[field], field)
     if "transit" in config and role != "transit":
         raise ValueError("transit settings require the transit role.")
+    exit_slug = _exit_node_slug(config) if role == "exit" else "exit"
     if "exit_client" in config:
         if role != "exit":
             raise ValueError("exit_client requires the exit role.")
-        config["exit_client"] = _exit_client(config["exit_client"], force)
+        config["exit_client"] = _exit_client(
+            config["exit_client"], force, default_name=f"transit-{exit_slug}",
+        )
     exit_warp_fields = ("warp", "warp_outbound_file", "warp_endpoint", "warp_exit_client")
     if role != "exit":
         for field in exit_warp_fields:
@@ -458,6 +482,7 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
         elif "warp_exit_client" in config:
             config["warp_exit_client"] = _exit_client(
                 config["warp_exit_client"], force, field_label="warp_exit_client",
+                default_name=f"warp-{exit_slug}",
             )
             if isinstance(config.get("exit_client"), dict) and isinstance(config["warp_exit_client"], dict):
                 if config["exit_client"]["name"].casefold() == config["warp_exit_client"]["name"].casefold():
@@ -469,7 +494,11 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
         "warp_remark", "warp_tag", "warp_address",
     )
     transit_pinned_fields = (
-        "direct_xhttp_backend_port", "pinned_exits_enabled", "pinned_exits_failback_enabled", "pinned_exits",
+        "direct_xhttp_backend_port",
+        "pinned_exits_enabled",
+        "pinned_exits_failback_enabled",
+        "pinned_exits_failback_exclude_from_sub",
+        "pinned_exits",
     )
     if role != "transit":
         for field in (*transit_warp_fields, *transit_pinned_fields):
@@ -534,7 +563,11 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
                 config.pop(field, None)
         if not files and not warp_files and not (transit["allow_pending_exits"] or restoring):
             raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
-        for field in ("pinned_exits_enabled", "pinned_exits_failback_enabled"):
+        for field in (
+            "pinned_exits_enabled",
+            "pinned_exits_failback_enabled",
+            "pinned_exits_failback_exclude_from_sub",
+        ):
             if type(config.setdefault(field, False)) is not bool:
                 raise ValueError(f"{field} must be true or false.")
         if config["https"] != "caddy":
@@ -564,11 +597,27 @@ def _validate_role(config: dict[str, Any], force: bool, *, restoring: bool, expl
                 raise ValueError("pinned_exits requires pinned_exits_enabled: true.")
             if explicit.get("pinned_exits_failback_enabled") is True:
                 raise ValueError("pinned_exits_failback_enabled requires pinned_exits_enabled: true.")
+            if explicit.get("pinned_exits_failback_exclude_from_sub") is True:
+                raise ValueError("pinned_exits_failback_exclude_from_sub requires pinned_exits_enabled: true.")
+            config["pinned_exits_failback_exclude_from_sub"] = False
             config.pop("direct_xhttp_backend_port", None)
             config.pop("pinned_exits", None)
 
 
-def _exit_client(raw: object, force: bool, *, field_label: str = "exit_client") -> dict[str, Any] | bool:
+def _exit_node_slug(config: Mapping[str, Any]) -> str:
+    for field in ("domain", "reality_address", "direct_xhttp_address", "panel_domain"):
+        value = config.get(field)
+        if isinstance(value, str) and value.strip():
+            label = value.strip().split(".", 1)[0].lower()
+            label = re.sub(r"[^a-z0-9-]+", "-", label).strip("-")[:56].rstrip("-")
+            if label:
+                return label
+    return "exit"
+
+
+def _exit_client(
+    raw: object, force: bool, *, field_label: str = "exit_client", default_name: str | None = None,
+) -> dict[str, Any] | bool:
     from setup3ui.panel.clients import CLIENT_NAME, FLOW_CHOICES, VISION, validate_selection
 
     if raw is False:
@@ -579,6 +628,8 @@ def _exit_client(raw: object, force: bool, *, field_label: str = "exit_client") 
     options = _clean_fields(raw, fields, field_label, force)
     if options.setdefault("flow", VISION) not in FLOW_CHOICES:
         raise ValueError(f"{field_label}.flow must be xtls-rprx-vision or none.")
+    if options.get("name") == "auto" and default_name:
+        options["name"] = default_name
     if not isinstance(name := options.get("name"), str) or not CLIENT_NAME.fullmatch(name):
         raise ValueError(f"{field_label}.name must be a valid VLESS client name.")
     tags = options.get("inbounds")
@@ -595,6 +646,9 @@ def _exit_client(raw: object, force: bool, *, field_label: str = "exit_client") 
         raise ValueError(f"{field_label}.export_inbound must be auto or an inbound tag.")
     if "all" not in tags and export != "auto" and export not in tags:
         raise ValueError(f"{field_label}.export_inbound must be included in {field_label}.inbounds.")
+    if options.get("export_outbound") == "auto":
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", name).strip("-") or "exit"
+        options["export_outbound"] = f"{safe_name}.json"
     filename = options.get("export_outbound")
     if not isinstance(filename, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.json", filename):
         raise ValueError(f"{field_label}.export_outbound must be a JSON filename within outbounds/.")

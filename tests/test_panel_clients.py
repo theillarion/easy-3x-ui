@@ -122,8 +122,40 @@ class ClientTests(TestCase):
     def test_validate_profile_and_overrides(self) -> None:
         raw = {"domain": "example.org", "email": "ops@example.org", "role": "exit"}
         default = validate_config(raw)["exit_client"]
-        self.assertEqual(default["name"], "ru1-transit")
+        self.assertEqual(default["name"], "transit-example")
+        self.assertEqual(default["export_outbound"], "transit-example.json")
         self.assertEqual(default["inbounds"], ["all"])
+
+        en1 = validate_config({"domain": "en1.example.org", "email": "ops@example.org", "role": "exit"})
+        en2 = validate_config({"domain": "en2.example.org", "email": "ops@example.org", "role": "exit"})
+        self.assertEqual(en1["exit_client"]["name"], "transit-en1")
+        self.assertEqual(en1["exit_client"]["export_outbound"], "transit-en1.json")
+        self.assertEqual(en1["warp_exit_client"]["name"], "warp-en1")
+        self.assertEqual(en1["warp_exit_client"]["export_outbound"], "warp-en1.json")
+        self.assertEqual(en2["exit_client"]["name"], "transit-en2")
+        self.assertEqual(en2["warp_exit_client"]["name"], "warp-en2")
+        self.assertNotEqual(en1["exit_client"]["name"], en2["exit_client"]["name"])
+
+        custom = validate_config(raw | {"exit_client": {"name": "custom-exit", "export_outbound": "auto"}})
+        self.assertEqual(custom["exit_client"]["name"], "custom-exit")
+        self.assertEqual(custom["exit_client"]["export_outbound"], "custom-exit.json")
+
+        legacy = validate_config(
+            raw | {"exit_client": {"name": "ru1-transit", "export_outbound": "ru1-transit.json"}}
+        )
+        self.assertEqual(legacy["exit_client"]["name"], "ru1-transit")
+        self.assertEqual(legacy["exit_client"]["export_outbound"], "ru1-transit.json")
+
+        fallback = validate_config({
+            "role": "exit",
+            "panel_domain": "master.de1.example.org",
+            "subscription_domain": "gateway.de1.example.org",
+            "reality_address": "de1.example.org",
+            "email": "ops@example.org",
+        })
+        self.assertEqual(fallback["exit_client"]["name"], "transit-de1")
+        self.assertEqual(fallback["warp_exit_client"]["name"], "warp-de1")
+
         self.assertIs(validate_config(raw | {"exit_client": False})["exit_client"], False)
         for override in (
             {"flow": "invalid"}, {"name": "/name"}, {"inbounds": ["all", "tcp"]}, {"export_outbound": "../exit.json"},

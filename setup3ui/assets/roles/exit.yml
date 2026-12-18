@@ -3,25 +3,27 @@ panel_port: 2053
 subscription_port: 2096
 reality: true
 reality_backend_port: 8444
+reality_exclude_from_sub: true
 direct_xhttp: true
 direct_xhttp_enabled: false
+direct_xhttp_exclude_from_sub: true
 direct_xhttp_port: 8443
 reality_remark: '#FLAG DIRECT сервер'
 direct_xhttp_remark: '#FLAG DIRECT FAILBACK сервер'
 exit_client:
-  name: ru1-transit
+  name: auto
   flow: xtls-rprx-vision
   inbounds: all
   export_inbound: auto
-  export_outbound: ru1-transit.json
+  export_outbound: auto
 warp: true
 warp_endpoint: engage.cloudflareclient.com:2408
 warp_exit_client:
-  name: ru1-warp
+  name: auto
   flow: xtls-rprx-vision
   inbounds: all
   export_inbound: auto
-  export_outbound: ru1-warp.json
+  export_outbound: auto
 cdn: []
 routing_file: presets/exit/routing.json
 dns_file: presets/exit/dns.json

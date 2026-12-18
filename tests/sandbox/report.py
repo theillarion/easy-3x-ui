@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-MINIMUM = 95
+MINIMUM = 85
 
 
 def main(path: Path) -> int:

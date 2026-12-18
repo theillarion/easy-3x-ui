@@ -87,19 +87,19 @@ sudo setup-3x-ui node remove --name RU1 --yes
 
 ```yaml
 exit_client:
-  name: ru1-transit
+  name: auto
   inbounds: all
   export_inbound: auto
-  export_outbound: ru1-transit.json
+  export_outbound: auto
 ```
 
 | Поле | Значение |
 | --- | --- |
-| `name` | Имя клиента в 3x-ui и тег экспортированного outbound. |
+| `name` | Имя клиента в 3x-ui и тег экспортированного outbound. По умолчанию `auto` разворачивается в `transit-<узел>` по первой метке `domain` (например, `transit-en1`, [ADR-0007](adr/0007-exit-service-client-node-scoped-defaults.md)). |
 | `flow` | Flow клиента: `xtls-rprx-vision` по умолчанию или `none`. |
 | `inbounds` | `all` привязывает клиента ко всем включённым локальным VLESS-инбаундам. Можно перечислить нужные теги списком YAML. |
 | `export_inbound` | `auto` выбирает среди привязанных настроенных входов по порядку TCP REALITY, прямой XHTTP REALITY, затем CDN. Вместо `auto` можно задать конкретный тег. |
-| `export_outbound` | Имя JSON-файла в каталоге `<install_dir>/outbounds/`. По умолчанию полный путь — `/opt/3x-ui/outbounds/ru1-transit.json`. |
+| `export_outbound` | Имя JSON-файла в каталоге `<install_dir>/outbounds/`. По умолчанию `auto` разворачивается в `<name>.json` (например, `/opt/3x-ui/outbounds/transit-en1.json`). |
 
 Повторное применение добавляет недостающие привязки и сохраняет UUID существующего клиента. При отсутствии VLESS-транспортов или с `exit_client: false` автоматическое создание пропускается. После сброса UUID и ключи инбаундов генерируются снова. После восстановления SQLite из бэкапа запусти штатное повторное применение, чтобы обновить экспорт по восстановленным данным.
 
@@ -109,21 +109,21 @@ exit_client:
 role: transit
 transit:
   outbound_files:
-    - /root/exit-outbounds/ru1-transit.json
+    - /root/exit-outbounds/transit-en1.json
 ```
 
 На транзите примени конфиг командой `sudo setup-3x-ui install --config /root/transit.yml`. После сброса `exit` передай обновлённый файл и повтори эту команду на транзите.
 
 ### Маршрут через Cloudflare WARP (`exit` и `transit`)
 
-В профиле `exit` по умолчанию включён userspace-outbound `warp` (`protocol: "wireguard"`), второй служебный клиент `warp_exit_client` (`ru1-warp`) и экспорт `/opt/3x-ui/outbounds/ru1-warp.json`:
+В профиле `exit` по умолчанию включён userspace-outbound `warp` (`protocol: "wireguard"`), второй служебный клиент `warp_exit_client` (`name: auto` → `warp-<узел>`) и экспорт `/opt/3x-ui/outbounds/warp-<узел>.json`:
 
 | Поле | Роль | Значение |
 | --- | --- | --- |
 | `warp` | `exit` | Включает выход `warp` (`true` по умолчанию). |
 | `warp_outbound_file` | `exit` | Абсолютный путь к готовому JSON-файлу WireGuard (`0600`). Если указан, авторегистрация в Cloudflare не выполняется. |
 | `warp_endpoint` | `exit` | Endpoint WireGuard `host:port`, по умолчанию `engage.cloudflareclient.com:2408`. |
-| `warp_exit_client` | `exit` | Служебный клиент (`ru1-warp`, экспорт `ru1-warp.json`) или `false`. |
+| `warp_exit_client` | `exit` | Служебный клиент (`auto` → `warp-<узел>`, экспорт `warp-<узел>.json`, [ADR-0007](adr/0007-exit-service-client-node-scoped-defaults.md)) или `false`. |
 | `transit.warp_outbound_files` | `transit` | Список абсолютных путей к экспортированным WARP-выходам `exit`-нод (балансировщик `proxy-warp`). |
 | `warp_inbound` | `transit` | Включает клиентский инбаунд `AUTO WARP` на `:443` через Caddy L4 (по умолчанию `true`, если заданы `transit.warp_outbound_files`). |
 | `warp_domain` | `transit` | Поддомен и SNI для `AUTO WARP`, по умолчанию `warp.<domain>`. |
@@ -137,14 +137,17 @@ transit:
 
 | Поле | Роль | Значение |
 | --- | --- | --- |
+| `reality_exclude_from_sub` | Все | Исключает ли инбаунд `reality` из клиентских подписок через `excludeFromSub` (`true` по умолчанию на `exit`, `false` на остальных). На `exit` оставляет `in-8444-tcp` включённым (`enable: true`) для `ru1-transit`/`ru1-warp` и экспорта outbound. |
 | `direct_xhttp_enabled` | Все | Включает ли инбаунд `direct_xhttp` в 3x-ui (`false` по умолчанию на `exit`, `true` на `transit` и `none`). При `false` инбаунд создаётся с готовыми ключами и Xray-маршрутами, но скрыт из подписки до включения. |
+| `direct_xhttp_exclude_from_sub` | Все | Исключает ли инбаунд `direct_xhttp` из клиентских подписок (`true` по умолчанию на `exit`, `false` на остальных). |
 | `pinned_exits_enabled` | `transit` (Caddy) | Создаёт для каждого `exit` из `transit.outbound_files` парные инбаунды `#FLAG TRANSIT` (`:443`) и `#FLAG TRANSIT FAILBACK` (`:8443`) за Caddy Layer 4 по SNI (`true` по умолчанию). |
 | `pinned_exits_failback_enabled` | `transit` | Начальное состояние `enable` для `#FLAG TRANSIT FAILBACK` (`false` по умолчанию). |
+| `pinned_exits_failback_exclude_from_sub` | `transit` | Исключает ли `#FLAG TRANSIT FAILBACK` из клиентских подписок через `excludeFromSub` (`true` по умолчанию при `pinned_exits_enabled: true`). |
 | `direct_xhttp_backend_port` | `transit` (Caddy) | Локальный loopback-порт Xray для `AUTO FAILBACK` за Caddy Layer 4 `:8443` (по умолчанию `8446`). |
-| `pinned_exits[]` | `transit` | Необязательные переопределения для отдельных `exit` по ключу `exit` (тег outbound): `slug`, `domain`, `remark`, `failback_remark`, `tcp_backend_port`, `xhttp_backend_port`, `local_target_port`, `tcp_tag`, `xhttp_tag`, `enabled`, `failback_enabled`. |
+| `pinned_exits[]` | `transit` | Необязательные переопределения для отдельных `exit` по ключу `exit` (тег outbound): `slug`, `domain`, `remark`, `failback_remark`, `tcp_backend_port`, `xhttp_backend_port`, `local_target_port`, `tcp_tag`, `xhttp_tag`, `enabled`, `failback_enabled`, `exclude_from_sub`, `failback_exclude_from_sub`. |
 | `subscription_hosts[].xhttp_inbound_port` | `panel` | Локальный порт XHTTP на узле (`8446` на `transit` с F-005), публикуется на внешнем `xhttp_port` (`8443`). По умолчанию равен `xhttp_port`. |
-| `subscription_hosts[].pinned_tcp_inbound_ports` | `panel` | Список локальных TCP-портов выделенных маршрутов (`[8450, ...]`), публикуются с `tcp_port` (`443`). |
-| `subscription_hosts[].pinned_xhttp_inbound_ports` | `panel` | Список локальных XHTTP-портов выделенных маршрутов (`[8451, ...]`), публикуются с `xhttp_port` (`8443`). |
+| `subscription_hosts[].pinned_tcp_inbound_ports` | `panel` | Список локальных TCP-портов выделенных маршрутов (`[8450, ...]`), публикуются с `tcp_port` (`443`). Host `remark` автоматически задаётся как `<transit>→<exit-slug>` ([ADR-0006](adr/0006-pinned-transit-host-remark-format.md)). |
+| `subscription_hosts[].pinned_xhttp_inbound_ports` | `panel` | Список локальных XHTTP-портов выделенных маршрутов (`[8451, ...]`), публикуются с `xhttp_port` (`8443`). Host `remark` автоматически задаётся как `<transit>→<exit-slug>` ([ADR-0006](adr/0006-pinned-transit-host-remark-format.md)). |
 
 ## Создание клиента командой
 
@@ -243,6 +246,7 @@ subscription_hosts:
 | Поле                   | Режим HTTPS | Формат и значение по умолчанию                                      | Когда заполнять и что меняется                                                                                                                                   |
 | ---------------------- | ----------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `reality`              | Оба         | `true` или `false`. По умолчанию `false`.                           | Включает VLESS TCP REALITY.                                                                                                                                      |
+| `reality_exclude_from_sub` | Оба     | `true` или `false`. По умолчанию `true` на `exit`, `false` на остальных. | Исключает создаваемый инбаунд `reality` из клиентских подписок (`excludeFromSub`). На `exit` оставляет `enable: true` для транзитных клиентов и экспорта.      |
 | `reality_port`         | `certbot`   | Целое число. По умолчанию `443`.                                    | Внешний порт TCP REALITY при `reality: true`.                                                                                                                    |
 | `reality_backend_port` | `caddy`     | Целое число. По умолчанию `8444`.                                   | Локальный порт Xray при `reality: true`. Клиент подключается к Caddy на внешнем `443`.                                                                           |
 | `reality_address`      | `caddy`     | Доменное имя. По умолчанию `domain`.                                | Адрес сервера в клиентской ссылке TCP REALITY при `reality: true`. Если `domain` отсутствует, укажи его явно.                                                    |
@@ -256,6 +260,7 @@ subscription_hosts:
 | `reality_sni_scan_timeout` | Оба | Положительное целое число секунд. По умолчанию `30`. | Ограничивает время работы `scanner`. По истечении таймаута установщик проверяет имена, которые сканер успел найти. |
 | `direct_xhttp`         | Оба         | `true` или `false`. По умолчанию `false`.                           | Включает прямой VLESS XHTTP REALITY.                                                                                                                             |
 | `direct_xhttp_enabled` | Оба         | `true` или `false`. По умолчанию `false` на `exit`, `true` на остальных. | Состояние `enable` создаваемого инбаунда `direct_xhttp` (при `false` скрыт из подписки, но готов к включению).                                              |
+| `direct_xhttp_exclude_from_sub` | Оба | `true` или `false`. По умолчанию `true` на `exit`, `false` на остальных. | Исключает создаваемый инбаунд `direct_xhttp` из клиентских подписок (`excludeFromSub`).                                                                          |
 | `direct_xhttp_port`    | Оба         | Целое число. По умолчанию `8443`.                                   | Внешний порт прямого XHTTP REALITY.                                                                                                                              |
 | `direct_xhttp_path`    | Оба         | `/`, путь с начальным `/` или `generate`. По умолчанию `/`.         | Путь прямого XHTTP. `generate` создаёт путь вида `/media/hls/<случайная часть>/index.m3u8`.                                                                      |
 | `reality_tag` | Оба | По умолчанию `in-<порт прослушивания>-tcp`. | Желаемый тег TCP REALITY. В Caddy учитывается локальный порт Xray. |

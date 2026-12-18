@@ -8,7 +8,10 @@ docs/adr/
 ├── 0001-exit-direct-ipv4-priority.md
 ├── 0002-exit-warp-transit-route.md
 ├── 0003-transit-pinned-exits-and-failback-defaults.md
-└── 0004-cdn-xhttp-omit-default-placements.md
+├── 0004-cdn-xhttp-omit-default-placements.md
+├── 0005-exclude-direct-and-failback-from-subscriptions.md
+├── 0006-pinned-transit-host-remark-format.md
+└── 0007-exit-service-client-node-scoped-defaults.md
 ```
 
 ## Список решений
@@ -17,6 +20,9 @@ docs/adr/
 - `ADR-0002` · [Схема маршрута WARP (`AUTO WARP` на `transit` + второй служебный клиент на `exit`)](0002-exit-warp-transit-route.md) · Принято (`F-004`)
 - `ADR-0003` · [Выделенные транзитные маршруты к каждой `exit`-ноде и дефолты `FAILBACK`](0003-transit-pinned-exits-and-failback-defaults.md) · Принято (`F-005`)
 - `ADR-0004` · [Не задавать дефолтные `sessionIDPlacement` и `seqPlacement` в шаблонах CDN-XHTTP](0004-cdn-xhttp-omit-default-placements.md) · Принято (`I-001`)
+- `ADR-0005` · [Исключение `DIRECT` и `FAILBACK` из подписок через `excludeFromSub`](0005-exclude-direct-and-failback-from-subscriptions.md) · Принято
+- `ADR-0006` · [Автоматический формат Host remark `<transit>→<exit-slug>` для выделенных транзитных маршрутов](0006-pinned-transit-host-remark-format.md) · Принято
+- `ADR-0007` · [Уникальные имена служебных клиентов на роли `exit` по имени узла](0007-exit-service-client-node-scoped-defaults.md) · Принято
 
 ## Как добавить решение
 

@@ -3,7 +3,7 @@
 import base64
 import json
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -151,3 +151,163 @@ class DiagnosticTests(TestCase):
             ],
         )
         self.assertNotIn("test-id", output.getvalue())
+
+    def test_client_lifecycle_and_errors(self) -> None:
+        class FakeSocket:
+            def __init__(self, reply: bytes) -> None:
+                self.reply = reply
+                self.sent = b""
+
+            def __enter__(self) -> "FakeSocket":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+            def sendall(self, data: bytes) -> None:
+                self.sent += data
+
+            def recv(self, _size: int) -> bytes:
+                return self.reply
+
+        class FakeProc:
+            def __init__(self, *, poll_seq=None, wait_timeout: bool = False) -> None:
+                self.stdin = BytesIO()
+                self.poll_seq = list(poll_seq or [None, None])
+                self.wait_timeout = wait_timeout
+                self.killed = False
+                self.terminated = False
+
+            def __enter__(self) -> "FakeProc":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+            def poll(self):
+                if len(self.poll_seq) > 1:
+                    return self.poll_seq.pop(0)
+                return self.poll_seq[0]
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout: int = 3) -> None:
+                if self.wait_timeout:
+                    raise connections.subprocess.TimeoutExpired("xray", timeout)
+
+            def kill(self) -> None:
+                self.killed = True
+
+        # Normal handshake + TimeoutExpired on terminate->kill
+        proc = FakeProc(wait_timeout=True)
+        with (
+            patch.object(connections.subprocess, "Popen", return_value=proc),
+            patch.object(connections.socket, "create_connection", side_effect=[OSError("wait"), FakeSocket(b"\x05\x00")]),
+            patch.object(connections.time, "sleep"),
+        ):
+            with connections._client("xray", {"protocol": "vless"}) as port:
+                self.assertIsInstance(port, int)
+        self.assertTrue(proc.terminated and proc.killed)
+
+        # Early process exit
+        with (
+            patch.object(connections.subprocess, "Popen", return_value=FakeProc(poll_seq=[1])),
+            self.assertRaisesRegex(ValueError, "could not start"),
+        ):
+            with connections._client("xray", {}):
+                pass
+
+        # Bad SOCKS5 reply
+        with (
+            patch.object(connections.subprocess, "Popen", return_value=FakeProc()),
+            patch.object(connections.socket, "create_connection", return_value=FakeSocket(b"\x05\xff")),
+            self.assertRaisesRegex(ValueError, "SOCKS proxy"),
+        ):
+            with connections._client("xray", {}):
+                pass
+
+        # Exhausted retries
+        with (
+            patch.object(connections.subprocess, "Popen", return_value=FakeProc()),
+            patch.object(connections.socket, "create_connection", side_effect=OSError("down")),
+            patch.object(connections.time, "sleep"),
+            self.assertRaisesRegex(ValueError, "SOCKS proxy"),
+        ):
+            with connections._client("xray", {}):
+                pass
+
+    def test_select_and_test_connections_modes(self) -> None:
+        links = [self.link + "#First", self.link + "?type=ws#Second"]
+        self.assertEqual(connections._select(links, interactive=False)[0][0], "1. First")
+        with patch("builtins.input", return_value="all"):
+            self.assertEqual(len(connections._select(links, interactive=True)), 2)
+        with patch("builtins.input", return_value="2, 1"):
+            selected = connections._select(links, interactive=True)
+            self.assertEqual([s[0] for s in selected], ["2. Second", "1. First"])
+        with patch("builtins.input", return_value="99"), self.assertRaisesRegex(ValueError, "Invalid connection"):
+            connections._select(links, interactive=True)
+
+        cfg = {
+            "https": "caddy",
+            "panel_domain": "panel.example.org",
+            "subscription_domain": "sub.example.org",
+            "cdn": [{"origin": "origin.example.org", "edge": "edge.example.org"}],
+        }
+        output = StringIO()
+        sub_body = f"{self.link}#One\nvmess://skip\n".encode()
+
+        class FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+            def read(self, _n: int) -> bytes:
+                return self.data
+
+        class FakeOpener:
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+            def open(self, _url: str, timeout: int = 15) -> FakeResp:
+                return FakeResp(self.data)
+
+        from contextlib import nullcontext
+        with (
+            patch.object(connections.os, "isatty", return_value=True),
+            patch.object(connections.getpass, "getpass", return_value="https://sub.example.org/token"),
+            patch.object(connections, "build_opener", return_value=FakeOpener(sub_body)),
+            patch.object(connections.shutil, "which", return_value=None),
+            patch("setup3ui.diagnostics.xray.download_xray", return_value="/tmp/xray") as dl,
+            patch.object(connections, "_client", return_value=nullcontext(1080)),
+            patch.object(connections, "_probe", side_effect=[
+                {"connection": "panel", "resource": "https://panel.example.org/", "available": False, "status": 404, "latency_ms": 5},
+                {"connection": "subscription", "resource": "https://sub.example.org/", "available": False, "status": None, "latency_ms": 5},
+                {"connection": "edge", "resource": "https://edge.example.org/", "available": True, "status": 200, "latency_ms": 5},
+                {"connection": "origin", "resource": "https://origin.example.org/", "available": True, "status": 200, "latency_ms": 5},
+                {"connection": "direct", "resource": "https://example.org/", "available": True, "status": 200, "latency_ms": 10},
+                {"connection": "1. One", "resource": "https://example.org/", "available": True, "status": 200, "latency_ms": 12},
+            ]),
+            redirect_stdout(output),
+        ):
+            connections.test_connections(cfg, None, ["https://example.org/"], "xray", False, download=True)
+        dl.assert_called_once()
+        text = output.getvalue()
+        self.assertIn("panel | https://panel.example.org/ | available | HTTP 404", text)
+        self.assertIn("subscription | https://sub.example.org/ | unavailable | no HTTPS response", text)
+        self.assertIn("Skipped 1 unsupported subscription entries.", text)
+
+        # Oversized & failed subscription download
+        with (
+            patch.object(connections.os, "isatty", return_value=True),
+            patch.object(connections.getpass, "getpass", return_value="https://sub.example.org/big"),
+            patch.object(connections, "build_opener", return_value=FakeOpener(b"x" * 2_000_001)),
+            patch.object(connections, "_probe", return_value={"connection": "direct", "resource": "https://example.org/", "available": True, "status": 200, "latency_ms": 1}),
+            self.assertRaisesRegex(ValueError, "Could not load the subscription"),
+        ):
+            connections.test_connections(None, None, ["https://example.org/"], "xray", False)

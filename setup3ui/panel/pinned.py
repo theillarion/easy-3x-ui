@@ -28,6 +28,8 @@ PINNED_OVERRIDE_FIELDS = {
     "xhttp_tag",
     "enabled",
     "failback_enabled",
+    "exclude_from_sub",
+    "failback_exclude_from_sub",
 }
 SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -50,6 +52,8 @@ class PinnedExit:
     xhttp_remark: str
     tcp_enabled: bool
     xhttp_enabled: bool
+    tcp_exclude_from_sub: bool = False
+    xhttp_exclude_from_sub: bool = False
 
     @property
     def inbound_tags(self) -> tuple[str, ...]:
@@ -136,7 +140,7 @@ def validate_pinned_overrides(raw: object, *, force: bool = False) -> list[dict[
                 port = item[field]
                 if type(port) is not int or not 1 <= port <= 65535:
                     raise ValueError(f"{label}.{field} must be a port between 1 and 65535.")
-        for field in ("enabled", "failback_enabled"):
+        for field in ("enabled", "failback_enabled", "exclude_from_sub", "failback_exclude_from_sub"):
             if field in item and type(item[field]) is not bool:
                 raise ValueError(f"{label}.{field} must be true or false.")
         overrides.append(item)
@@ -257,6 +261,13 @@ def resolve_pinned_exits(
                 xhttp_remark=override.get("failback_remark", DEFAULT_PINNED_FAILBACK_REMARK),
                 tcp_enabled=bool(override.get("enabled", True)),
                 xhttp_enabled=bool(override.get("failback_enabled", config.get("pinned_exits_failback_enabled", False))),
+                tcp_exclude_from_sub=bool(override.get("exclude_from_sub", False)),
+                xhttp_exclude_from_sub=bool(
+                    override.get(
+                        "failback_exclude_from_sub",
+                        config.get("pinned_exits_failback_exclude_from_sub", False),
+                    )
+                ),
             )
         )
 

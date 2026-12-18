@@ -6,7 +6,7 @@ from copy import deepcopy
 from typing import Any
 
 from setup3ui.panel.api import PanelAPI
-from setup3ui.panel.inbounds import prepare_host
+from setup3ui.panel.inbounds import host_remark, pinned_host_remark, prepare_host
 
 INBOUND_LIST = "panel/api/inbounds/list"
 HostChange = tuple[str, dict[str, Any]]
@@ -43,6 +43,18 @@ def listener(
     return matches[0]
 
 
+def _pinned_host_remark(address: str, inbound: Mapping[str, Any]) -> str:
+    """Derive '<transit>→<exit-slug>' from a pinned inbound's SNI domain, falling back to '<transit>'."""
+    stream = inbound.get("streamSettings")
+    reality = stream.get("realitySettings") if isinstance(stream, Mapping) else None
+    names = reality.get("serverNames") if isinstance(reality, Mapping) else None
+    if isinstance(names, Sequence) and not isinstance(names, (str, bytes)) and names:
+        first = names[0]
+        if isinstance(first, str) and first.strip():
+            return pinned_host_remark(address, host_remark(first.strip()))
+    return host_remark(address)
+
+
 def panel_host_changes(
     api: PanelAPI, config: Mapping[str, Any], *, node_name: str | None = None,
 ) -> list[HostChange]:
@@ -66,18 +78,21 @@ def panel_host_changes(
         if len(matches) != 1 or type(matches[0].get("id")) is not int:
             raise ValueError(f"Expected one node named {host['node']} on the panel.")
         endpoints = [
-            ("tcp", host["tcp_inbound_port"], host["tcp_port"]),
-            ("xhttp", host["xhttp_inbound_port"], host["xhttp_port"]),
+            ("tcp", host["tcp_inbound_port"], host["tcp_port"], False),
+            ("xhttp", host["xhttp_inbound_port"], host["xhttp_port"], False),
         ]
         if "warp_inbound_port" in host:
-            endpoints.append(("tcp", host["warp_inbound_port"], host["warp_port"]))
+            endpoints.append(("tcp", host["warp_inbound_port"], host["warp_port"], False))
         for port in host.get("pinned_tcp_inbound_ports", ()):
-            endpoints.append(("tcp", port, host["tcp_port"]))
+            endpoints.append(("tcp", port, host["tcp_port"], True))
         for port in host.get("pinned_xhttp_inbound_ports", ()):
-            endpoints.append(("xhttp", port, host["xhttp_port"]))
-        for transport, inbound_port, public_port in endpoints:
+            endpoints.append(("xhttp", port, host["xhttp_port"], True))
+        for transport, inbound_port, public_port, is_pinned in endpoints:
             inbound = listener(inbounds, inbound_port, transport, "reality", node=matches[0]["id"])
-            change = prepare_host(api, inbound["id"], host["address"], public_port, xhttp=transport == "xhttp")
+            label = _pinned_host_remark(host["address"], inbound) if is_pinned else None
+            change = prepare_host(
+                api, inbound["id"], host["address"], public_port, xhttp=transport == "xhttp", remark=label,
+            )
             if change:
                 changes.append(change)
     return changes

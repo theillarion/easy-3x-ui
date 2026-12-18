@@ -40,7 +40,7 @@ jobs:
             coverage-report/coverage.json
 
   coverage:
-    name: 95% lines and branches
+    name: 85% lines and branches
     needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5

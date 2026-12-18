@@ -610,8 +610,11 @@ class ReconfigureTests(TestCase):
         updates = [c.args[0] for c in api.call.call_args_list if c.args[0].startswith("panel/api/inbounds/update/")]
         self.assertEqual(updates, ["panel/api/inbounds/update/1", "panel/api/inbounds/update/2"])
         self.assertFalse(entries[0]["sniffing"]["routeOnly"])
+        self.assertTrue(entries[0]["enable"])
+        self.assertTrue(entries[0]["excludeFromSub"])
         self.assertFalse(entries[1]["sniffing"]["routeOnly"])
         self.assertFalse(entries[1]["enable"])
+        self.assertTrue(entries[1]["excludeFromSub"])
         self.assertTrue(json.loads(entries[2]["sniffing"])["routeOnly"])
         self.assertEqual(entries[0]["settings"]["clients"], [{"id": "c1-uuid", "email": "c1"}])
 

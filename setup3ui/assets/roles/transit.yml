@@ -10,6 +10,7 @@ direct_xhttp_enabled: true
 direct_xhttp_port: 8443
 pinned_exits_enabled: true
 pinned_exits_failback_enabled: false
+pinned_exits_failback_exclude_from_sub: true
 reality_remark: '🇪🇺 AUTO сервер'
 direct_xhttp_remark: '🇪🇺 AUTO FAILBACK сервер'
 cdn: []

@@ -94,8 +94,8 @@ class WarpTests(unittest.TestCase):
         cfg = self._exit_cfg()
         self.assertTrue(cfg["warp"])
         self.assertEqual(cfg["warp_endpoint"], DEFAULT_WARP_ENDPOINT)
-        self.assertEqual(cfg["warp_exit_client"]["name"], "ru1-warp")
-        self.assertEqual(cfg["warp_exit_client"]["export_outbound"], "ru1-warp.json")
+        self.assertEqual(cfg["warp_exit_client"]["name"], "warp-en1")
+        self.assertEqual(cfg["warp_exit_client"]["export_outbound"], "warp-en1.json")
 
         disabled = self._exit_cfg(warp=False)
         self.assertFalse(disabled["warp"])
@@ -114,8 +114,8 @@ class WarpTests(unittest.TestCase):
             ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_inbound": True}, "requires the transit"),
             ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp": False, "warp_outbound_file": str(self.outbound_file)}, "requires warp: true"),
             ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_endpoint": "bad"}, "host:port"),
-            ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_exit_client": {"name": "ru1-transit", "inbounds": "all", "export_inbound": "auto", "export_outbound": "other.json"}}, "must be different"),
-            ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_exit_client": {"name": "other", "inbounds": "all", "export_inbound": "auto", "export_outbound": "ru1-transit.json"}}, "must be different"),
+            ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_exit_client": {"name": "transit-e", "inbounds": "all", "export_inbound": "auto", "export_outbound": "other.json"}}, "must be different"),
+            ({"role": "exit", "domain": "e.example.org", "email": "ops@example.org", "warp_exit_client": {"name": "other", "inbounds": "all", "export_inbound": "auto", "export_outbound": "transit-e.json"}}, "must be different"),
             ({"role": "transit", "domain": "r.example.org", "email": "ops@example.org", "warp_inbound": False, "transit": {"outbound_files": [str(self.exit_outbound)], "warp_outbound_files": [str(self.warp_exit_outbound)]}}, "requires warp_inbound: true"),
             ({"role": "transit", "domain": "r.example.org", "email": "ops@example.org", "warp_backend_port": 8445, "transit": {"outbound_files": [str(self.exit_outbound)]}}, "requires warp_inbound: true"),
             ({"role": "transit", "domain": "r.example.org", "email": "ops@example.org", "https": "certbot", "warp_inbound": True, "transit": {"allow_pending_exits": True}}, "requires role: transit with https: caddy"),
@@ -208,7 +208,7 @@ class WarpTests(unittest.TestCase):
         self.assertEqual([o["tag"] for o in tpl["outbounds"][:2]], ["direct", "warp"])
         rules = tpl["routing"]["rules"]
         self.assertEqual(rules[-1]["ruleTag"], EXIT_WARP_ROUTE_TAG)
-        self.assertEqual(rules[-1]["user"], ["ru1-warp"])
+        self.assertEqual(rules[-1]["user"], ["warp-en1"])
         self.assertEqual(rules[-1]["outboundTag"], "warp")
         # System & RU blocks appear before WARP user rule.
         private_idx = next(i for i, r in enumerate(rules) if r.get("ip") == ["geoip:private"])
@@ -303,3 +303,68 @@ class WarpTests(unittest.TestCase):
         self.assertEqual(len(changes), 3)
         self.assertEqual(changes[2][1]["inboundIds"], [7])
         self.assertEqual(changes[2][1]["port"], 443)
+
+    def test_warp_validation_file_and_api_errors(self) -> None:
+        from setup3ui.panel.warp import normalize_warp_outbound, provision_warp_outbound
+
+        for bad_ep in ("no-port", "host:0", "host:70000", "[bad-ipv6]:2408", "bad host:2408", "not_a_domain:2408"):
+            with self.subTest(bad_ep=bad_ep), self.assertRaises(ValueError):
+                validate_warp_endpoint(bad_ep)
+        self.assertEqual(validate_warp_endpoint("2001:db8::1:2408"), "[2001:db8::1]:2408")
+        self.assertEqual(validate_warp_endpoint("192.0.2.1:2408"), "192.0.2.1:2408")
+
+        for bad_ob in (
+            {"protocol": "vless"},
+            {"protocol": "wireguard"},
+            {"protocol": "wireguard", "settings": {}},
+            {"protocol": "wireguard", "settings": {"secretKey": "k", "address": []}},
+            {"protocol": "wireguard", "settings": {"secretKey": "k", "address": ["bad-cidr"]}},
+            {"protocol": "wireguard", "settings": {"secretKey": "k", "address": ["172.16.0.2/32"], "peers": []}},
+            {"protocol": "wireguard", "settings": {"secretKey": "k", "address": ["172.16.0.2/32"], "peers": [{}]}},
+            {"protocol": "wireguard", "settings": {"secretKey": "k", "address": ["172.16.0.2/32"], "peers": [{"publicKey": "p"}], "reserved": [1, 2]}},
+        ):
+            with self.subTest(bad_ob=bad_ob), self.assertRaises(ValueError):
+                normalize_warp_outbound(bad_ob, DEFAULT_WARP_ENDPOINT)
+
+        # File errors: missing, non-object JSON, invalid JSON, oversized
+        with self.assertRaisesRegex(ValueError, "Could not open"):
+            read_warp_outbound_file(self.root / "missing.json", DEFAULT_WARP_ENDPOINT)
+        bad_json = self.root / "bad.json"
+        bad_json.write_text("{", encoding="utf-8")
+        bad_json.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "valid JSON"):
+            read_warp_outbound_file(bad_json, DEFAULT_WARP_ENDPOINT)
+        arr_json = self.root / "arr.json"
+        arr_json.write_text("[]", encoding="utf-8")
+        arr_json.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            read_warp_outbound_file(arr_json, DEFAULT_WARP_ENDPOINT)
+
+        # provision_warp_outbound reuses existing template warp outbound
+        existing_tpl = {
+            "outbounds": [{
+                "tag": "warp",
+                "protocol": "wireguard",
+                "settings": {"secretKey": "k", "address": ["172.16.0.2/32"], "peers": [{"publicKey": "p", "endpoint": "192.0.2.1:2408"}]},
+            }],
+        }
+        reused = provision_warp_outbound(MagicMock(), {"warp_endpoint": "192.0.2.2:2408"}, self.root, existing_template=existing_tpl)
+        self.assertEqual(reused["settings"]["peers"][0]["endpoint"], "192.0.2.2:2408")
+
+        # provision_warp_outbound handles saved WARP data and malformed API responses
+        api = MagicMock()
+        api.call.side_effect = [
+            json.dumps({"private_key": "k-priv"}),
+            json.dumps({
+                "interface": {"addresses": {"v4": "172.16.0.2", "v6": "fd00::2"}},
+                "peers": [{"public_key": "k-pub"}],
+                "client_id": "AQID",
+            }),
+        ]
+        saved_res = provision_warp_outbound(api, {}, self.root)
+        self.assertEqual(saved_res["settings"]["reserved"], [1, 2, 3])
+
+        api_err = MagicMock()
+        api_err.call.side_effect = OSError("down")
+        with self.assertRaisesRegex(ValueError, "Could not auto-register Cloudflare WARP"):
+            provision_warp_outbound(api_err, {}, self.root)

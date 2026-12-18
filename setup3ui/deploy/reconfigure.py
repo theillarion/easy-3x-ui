@@ -34,7 +34,7 @@ from setup3ui.panel.clients import (
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
     _cdn, _pinned_inbounds, _warp_reality, add_inbound, default_reality_tag, default_warp_tag,
-    disabled_configured_inbound_tags, host_remark, inbound_remark, prepare_host, write_host,
+    disabled_configured_inbound_tags, host_remark, inbound_remark, pinned_host_remark, prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
 from setup3ui.panel.nodes import apply_nodes, prepare_nodes
@@ -206,9 +206,9 @@ def apply_config(
     )
     current_pinned = resolve_pinned_exits(current, strict=False)
     desired_pinned = resolve_pinned_exits(desired, strict=False)
-    current_pinned_by_tag = {item.outbound_tag: item for item in current_pinned}
-    desired_pinned_by_tag = {item.outbound_tag: item for item in desired_pinned}
-    added_pinned = [item for item in desired_pinned if item.outbound_tag not in current_pinned_by_tag]
+    current_pinned_by_slug = {item.slug: item for item in current_pinned}
+    desired_pinned_by_slug = {item.slug: item for item in desired_pinned}
+    added_pinned = [item for item in desired_pinned if item.slug not in current_pinned_by_slug]
     migrating_xhttp_to_caddy = has_caddy_xhttp_l4(desired) and not has_caddy_xhttp_l4(current)
     if has_caddy_xhttp_l4(desired) and (
         not has_caddy_xhttp_l4(current)
@@ -216,7 +216,7 @@ def apply_config(
     ):
         needed_ports.add(desired["direct_xhttp_backend_port"])
     for item in desired_pinned:
-        prev_pinned = current_pinned_by_tag.get(item.outbound_tag)
+        prev_pinned = current_pinned_by_slug.get(item.slug)
         if item.tcp_backend_port is not None and (
             prev_pinned is None or item.tcp_backend_port != prev_pinned.tcp_backend_port
         ):
@@ -230,7 +230,7 @@ def apply_config(
     need_pinned_stage = [
         (item.domain, item.local_target_port)
         for item in desired_pinned
-        if (prev_pinned := current_pinned_by_tag.get(item.outbound_tag)) is None
+        if (prev_pinned := current_pinned_by_slug.get(item.slug)) is None
         or item.domain != prev_pinned.domain
         or item.local_target_port != prev_pinned.local_target_port
     ] if desired["https"] == "caddy" else []
@@ -251,7 +251,7 @@ def apply_config(
         or (has_warp_inbound(current) and not has_warp_inbound(desired))
         or (has_caddy_xhttp_l4(current) and not has_caddy_xhttp_l4(desired))
         or (has_pinned_exits(current) and not has_pinned_exits(desired))
-        or bool(current_pinned_by_tag.keys() - desired_pinned_by_tag.keys())
+        or bool(current_pinned_by_slug.keys() - desired_pinned_by_slug.keys())
     ):
         raise ValueError("Keep the existing client transports when reapplying a transit role.")
     for port in previous_cdns:
@@ -310,6 +310,11 @@ def apply_config(
                 if has_caddy_xhttp_l4(desired):
                     inbound["listen"] = "127.0.0.1"
                     inbound["port"] = desired["direct_xhttp_backend_port"]
+            exclude_from_sub = bool(
+                desired.get("direct_xhttp_exclude_from_sub" if xhttp else "reality_exclude_from_sub", False)
+            )
+            if exclude_from_sub or "excludeFromSub" in previous:
+                inbound["excludeFromSub"] = exclude_from_sub
             if role == "exit":
                 _ensure_exit_sniffing(inbound)
             remark = desired.get(f"{name}_remark", inbound["remark"])
@@ -355,7 +360,7 @@ def apply_config(
             saved_tags["warp_tag"] = desired.get("warp_tag", default_warp_tag(desired))
 
         for item in desired_pinned:
-            prev_pinned = current_pinned_by_tag.get(item.outbound_tag)
+            prev_pinned = current_pinned_by_slug.get(item.slug)
             if prev_pinned is None:
                 continue
             if item.tcp_backend_port is not None and prev_pinned.tcp_backend_port is not None and item.tcp_tag is not None:
@@ -368,16 +373,19 @@ def apply_config(
                     target=f"127.0.0.1:{item.local_target_port}",
                 )
                 reality.setdefault("settings", {}).update(serverName=item.domain)
+                pinned_label = pinned_host_remark(desired["reality_address"], item.slug)
                 proxies = stream.get("externalProxy")
                 if isinstance(proxies, list) and len(proxies) == 1:
-                    proxies[0].update(dest=desired["reality_address"], remark=host_remark(desired["reality_address"]))
+                    proxies[0].update(dest=desired["reality_address"], remark=pinned_label)
                 inbound["listen"] = "127.0.0.1"
                 inbound["port"] = item.tcp_backend_port
                 inbound["enable"] = item.tcp_enabled
+                if item.tcp_exclude_from_sub or "excludeFromSub" in previous:
+                    inbound["excludeFromSub"] = item.tcp_exclude_from_sub
                 inbound["remark"] = inbound_remark(desired, item.tcp_remark, flags, flag_host=item.exit_address)
                 plan_inbound(inbound, previous, item.tcp_tag)
                 if "reality_address" not in changed:
-                    host = prepare_host(api, inbound["id"], desired["reality_address"], 443, xhttp=False)
+                    host = prepare_host(api, inbound["id"], desired["reality_address"], 443, xhttp=False, remark=pinned_label)
                     if host:
                         host_changes.append(host)
             if item.xhttp_backend_port is not None and prev_pinned.xhttp_backend_port is not None and item.xhttp_tag is not None:
@@ -394,12 +402,15 @@ def apply_config(
                 inbound["listen"] = "127.0.0.1"
                 inbound["port"] = item.xhttp_backend_port
                 inbound["enable"] = item.xhttp_enabled
+                if item.xhttp_exclude_from_sub or "excludeFromSub" in previous:
+                    inbound["excludeFromSub"] = item.xhttp_exclude_from_sub
                 inbound["remark"] = inbound_remark(desired, item.xhttp_remark, flags, flag_host=item.exit_address)
                 plan_inbound(inbound, previous, item.xhttp_tag)
                 address = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
                 host = prepare_host(
                     api, inbound["id"], address, desired["direct_xhttp_port"], xhttp=True,
                     previous_address=current.get("direct_xhttp_address"),
+                    remark=pinned_host_remark(address, item.slug),
                 )
                 if host:
                     host_changes.append(host)
@@ -578,10 +589,13 @@ def apply_config(
                 mark_database_write()
                 add_inbound(api, inbound, desired)
             for item in added_pinned:
+                xhttp_addr = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
+                xhttp_label = pinned_host_remark(xhttp_addr, item.slug)
                 for inbound, flag_host in _pinned_inbounds(image, desired, item):
                     inbound["remark"] = inbound_remark(desired, inbound["remark"], flags, flag_host=flag_host)
                     mark_database_write()
-                    add_inbound(api, inbound, desired)
+                    is_xhttp = inbound["streamSettings"]["network"] == "xhttp"
+                    add_inbound(api, inbound, desired, host_label=xhttp_label if is_xhttp else None)
             api.call("panel/api/server/restartXrayService", {})
 
         if transit and not aliases and (transit.transition or transit.update.changes_settings or adding_transit_clients):
@@ -627,11 +641,12 @@ def apply_config(
                 current_item = observed.get(inbound["id"], {})
                 if any(
                     current_item.get(key) != inbound[key]
-                    for key in ("tag", "remark", "enable", "port", "listen")
-                    if key in inbound and (key != "enable" or "enable" in current_item)
+                    for key in ("tag", "remark", "enable", "excludeFromSub", "port", "listen")
+                    if key in inbound and (key not in {"enable", "excludeFromSub"} or key in current_item)
                 ):
                     raise ValueError(
-                        f"3x-ui did not retain inbound settings (tag, remark, enable, port, listen) for ID {inbound['id']}."
+                        "3x-ui did not retain inbound settings "
+                        f"(tag, remark, enable, excludeFromSub, port, listen) for ID {inbound['id']}."
                     )
                 if role == "exit" and (current_item.get("sniffing") or {}).get("routeOnly") is not False:
                     raise ValueError(f"3x-ui did not retain sniffing.routeOnly: false for ID {inbound['id']}.")

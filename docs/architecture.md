@@ -149,8 +149,8 @@ flowchart TD
 | Порт | Bind | Владелец | Назначение | Тег инбаунда по умолчанию |
 | --- | --- | --- | --- | --- |
 | `80`, `443` | `0.0.0.0` | Caddy | ACME, панель, подписки, TCP REALITY L4 | — |
-| `8443` | `0.0.0.0` | Xray | `#FLAG DIRECT FAILBACK сервер` (по умолчанию `enable: false`) | `in-8443-xhttp` |
-| `8444` | `127.0.0.1` | Xray | `#FLAG DIRECT сервер` (TCP REALITY, `enable: true`) | `in-8444-tcp` |
+| `8443` | `0.0.0.0` | Xray | `#FLAG DIRECT FAILBACK сервер` (`enable: false`, `excludeFromSub: true`) | `in-8443-xhttp` |
+| `8444` | `127.0.0.1` | Xray | `#FLAG DIRECT сервер` (TCP REALITY, `enable: true`, `excludeFromSub: true`) | `in-8444-tcp` |
 | `2053`, `2096` | `127.0.0.1` | 3x-ui | Панель и подписки | — |
 
 ## Порядок правил маршрутизации Xray (`routing.rules`)
@@ -190,30 +190,33 @@ flowchart TD
 
 - Первый outbound `direct` (`freedom`) настроен с `streamSettings.sockopt.domainStrategy: "ForceIPv4v6"` (приоритет IPv4 с fallback на IPv6; [ADR-0001](adr/0001-exit-direct-ipv4-priority.md)).
 - Все управляемые инбаунды на `exit` используют `sniffing.routeOnly: false` (корректная маршрутизация и при literal IPv6).
-- Если включён `warp: true`, добавляется outbound `warp` (WireGuard) и терминальное правило `user: ["ru1-warp"]` → `outboundTag: "warp"`, а служебный клиент `ru1-transit` идёт в `direct` ([ADR-0002](adr/0002-exit-warp-transit-route.md)).
+- Если включён `warp: true`, добавляется outbound `warp` (WireGuard) и терминальное правило `user: [<warp_exit_client.name>]` → `outboundTag: "warp"` (по умолчанию `warp-<node>`), а служебный клиент `exit_client` (`transit-<node>`) идёт в `direct` ([ADR-0002](adr/0002-exit-warp-transit-route.md), [ADR-0007](adr/0007-exit-service-client-node-scoped-defaults.md)).
 
-## Состояние `FAILBACK`-инбаундов по умолчанию
+## Состояние `DIRECT`- и `FAILBACK`-инбаундов по умолчанию
 
-| Профиль | Узел | По умолчанию (`enable`) | Настройка YAML |
-| --- | --- | --- | --- |
-| `🇪🇺 AUTO сервер` (`:443`) | `transit` | `true` (включён) | `reality: true` |
-| `🇪🇺 AUTO FAILBACK сервер` (`:8443`) | `transit` | `true` (включён) | `direct_xhttp_enabled: true` |
-| `🇪🇺 AUTO WARP сервер` (`:443`) | `transit` | `true` (включён) | `warp_inbound: true` |
-| `#FLAG TRANSIT сервер` (`:443`) | `transit` | `true` (включён) | `pinned_exits_enabled: true` |
-| `#FLAG TRANSIT FAILBACK сервер` (`:8443`) | `transit` | **`false` (выключен)** | `pinned_exits_failback_enabled: false` |
-| `#FLAG DIRECT сервер` (`:443`) | `exit` | `true` (включён) | `reality: true` |
-| `#FLAG DIRECT FAILBACK сервер` (`:8443`) | `exit` | **`false` (выключен)** | `direct_xhttp_enabled: false` |
+Согласно [ADR-0003](adr/0003-transit-pinned-exits-and-failback-defaults.md) и [ADR-0005](adr/0005-exclude-direct-and-failback-from-subscriptions.md):
 
-Выключенные `FAILBACK`-инбаунды создаются в БД 3x-ui сразу с готовыми ключами REALITY, Caddy-маршрутами, DNS/Host-записями и правилами Xray `routing`, поэтому не попадают в клиентскую подписку, пока не будут включены. Чтобы активировать резервный транспорт, достаточно включить инбаунд тумблером в 3x-ui или задать `true` в YAML (и обновить подписку у клиента).
+| Профиль | Узел | `enable` | `excludeFromSub` | Настройки YAML |
+| --- | --- | --- | --- | --- |
+| `🇪🇺 AUTO сервер` (`:443`) | `transit` | `true` (включён) | `false` (в подписке) | `reality: true` |
+| `🇪🇺 AUTO FAILBACK сервер` (`:8443`) | `transit` | `true` (включён) | `false` (в подписке) | `direct_xhttp_enabled: true`, `direct_xhttp_exclude_from_sub: false` |
+| `🇪🇺 AUTO WARP сервер` (`:443`) | `transit` | `true` (включён) | `false` (в подписке) | `warp_inbound: true` |
+| `#FLAG TRANSIT сервер` (`:443`) | `transit` | `true` (включён) | `false` (в подписке) | `pinned_exits_enabled: true` |
+| `#FLAG TRANSIT FAILBACK сервер` (`:8443`) | `transit` | **`false` (выключен)** | **`true` (скрыт)** | `pinned_exits_failback_enabled: false`, `pinned_exits_failback_exclude_from_sub: true` |
+| `#FLAG DIRECT сервер` (`:443`) | `exit` | `true` (включён) | **`true` (скрыт)** | `reality: true`, `reality_exclude_from_sub: true` |
+| `#FLAG DIRECT FAILBACK сервер` (`:8443`) | `exit` | **`false` (выключен)** | **`true` (скрыт)** | `direct_xhttp_enabled: false`, `direct_xhttp_exclude_from_sub: true` |
+
+`#FLAG DIRECT сервер` на `exit` остаётся включённым (`enable: true`), так как на него выходят служебные клиенты `ru1-transit` и `ru1-warp` с `transit`, но исключён из клиентских подписок (`excludeFromSub: true`; экспорт outbound через `panel/api/clients/links/...` продолжает работать). Чтобы опубликовать `#FLAG DIRECT` в подписки, достаточно снять `excludeFromSub` в 3x-ui (или задать `reality_exclude_from_sub: false`). Для публикации `DIRECT FAILBACK` или `#FLAG TRANSIT FAILBACK` нужно и включить `enable`, и снять `excludeFromSub`.
 
 ## Синхронизация с центральной панелью (`panel`)
 
 Центральная панель (`role: panel`) подключает `transit` и `exit` через `panel_nodes` и публикует публичные порты через `subscription_hosts`:
-- `panel_nodes` с `inbounds: ["all"]` автоматически подтягивает все локальные инбаунды с `transit` и `exit`, сохраняя флаг `enable` (выключенные `FAILBACK` синхронизируются как выключенные и не попадают в подписку до включения).
+- `panel_nodes` с `inbounds: ["all"]` автоматически подтягивает все локальные инбаунды с `transit` и `exit`, сохраняя флаги `enable` и `excludeFromSub` (скрытые/выключенные `DIRECT` и `FAILBACK` не попадают в клиентские подписки).
 - `subscription_hosts` на `master` для `transit` с F-005 задаёт:
   - `tcp_inbound_port: 8444`, `tcp_port: 443`;
   - `xhttp_inbound_port: 8446`, `xhttp_port: 8443`;
   - `warp_inbound_port: 8445`, `warp_port: 443` (если включён WARP);
   - `pinned_tcp_inbound_ports: [8450, ...]` (публикуются с `tcp_port: 443`);
   - `pinned_xhttp_inbound_ports: [8451, ...]` (публикуются с `xhttp_port: 8443`).
+  - Для выделенных транзитных инбаундов (`pinned_*`) Host `remark` автоматически формируется в виде `<transit>→<exit-slug>` (например, `ru1→en1`, `ru1→en2`), чтобы профили разных `exit`-нод в одной стране различались в подписке без ручных переопределений ([ADR-0006](adr/0006-pinned-transit-host-remark-format.md)).
 - Пользовательских клиентов на `master` при добавлении новых инбаундов нужно привязать к этим инбаундам (служебные клиенты `ru1-transit` и `ru1-warp` на `exit` не привязываются к пользовательским подпискам).
