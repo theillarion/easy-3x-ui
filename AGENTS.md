@@ -20,6 +20,12 @@
 
 ## Соглашения
 
+- **Перед написанием, рефакторингом или ревью Python-кода обязательно открой и применяй базовые скиллы (читай их `SKILL.md` до начала правок):** `python-code-style`, `python-type-safety`, `python-anti-patterns`, `python-design-patterns`, `python-error-handling`.
+- **По задаче дополнительно открывай релевантные скиллы до начала работы:**
+  - архитектура, API, структура и модель домена: `architecture-patterns`, `api-design-principles`, `python-project-structure`, `domain-modeling`, `architecture-decision-records`;
+  - тесты: `python-testing-patterns`;
+  - сетевые вызовы, ресурсы, конфиги, упаковка: `python-resilience`, `python-resource-management`, `python-configuration`, `python-packaging`;
+  - безопасность: `security-audit`.
 - Пользовательская документация — на русском. Комментарии в коде, сообщения скриптов и логи — на простом английском.
 - Подробный справочник YAML держи в [docs/configuration.md](docs/configuration.md). [docs/README.md](docs/README.md) — оглавление документации.
 - Сохраняй поддержку Python 3.11 на Debian 12. Раскладывай код по назначению, как описано в [структуре проекта](docs/project-layout.md).

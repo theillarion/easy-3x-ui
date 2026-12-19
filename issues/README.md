@@ -9,9 +9,13 @@ issues/
 │   └── README.md
 ├── exit-remove-deleted-inbound-scope/
 │   └── README.md
+├── node-name-case-inconsistency/
+│   └── README.md
 ├── node-sync-adopted-inbound-tags/
 │   └── README.md
 ├── outbounds-permission-denied/
+│   └── README.md
+├── role-drift-redacted-before-aliases/
 │   └── README.md
 └── xhttp-seq-placement-old-client/
     └── README.md
@@ -24,6 +28,8 @@ issues/
 - `I-003` · [Передача `--config` принудительно отключает интерактивный ввод учётных данных](config-flag-disables-interactive/README.md) · Решено
 - `I-004` · [Ошибка `exit remove`: удалённый pinned-инбаунд остаётся в `transit.tags`](exit-remove-deleted-inbound-scope/README.md) · Решено
 - `I-005` · [Ошибка `node sync`: `nodes.py` не принимает переименованные 3x-ui инбаунды `n<nodeId>-in-<port>-tcp`](node-sync-adopted-inbound-tags/README.md) · Решено
+- `I-006` · [Несогласованный регистр имён узлов в `node add` и проверках `panel_nodes`](node-name-case-inconsistency/README.md) · Открыто
+- `I-007` · [Конфликт ролевых правил скрыт за `[redacted]` и срабатывает до переименования `aliases`](role-drift-redacted-before-aliases/README.md) · Открыто
 
 ## Как добавить проблему
 
