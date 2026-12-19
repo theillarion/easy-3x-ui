@@ -1136,3 +1136,289 @@ class RuntimeRoleTests(TestCase):
         self.assertFalse(any(not r.get("transitive") and r["name"] == "exit" for r in api.call(f"{NODES}/list")))
         self.assertFalse(any(r.get("nodeId") == new_node["id"] for r in api.call(transit.INBOUNDS, sensitive=True)))
         self.assertEqual(self.saved_config()["panel_nodes"], [])
+
+    def test_transit_exit_add_and_remove_against_real_exit_panel(self) -> None:
+        from setup3ui.deploy import managed as managed_mod
+
+        network = f"exit-sync-{uuid4().hex[:8]}"
+        docker("network", "create", network, capture=True)
+        self.addCleanup(docker, "network", "rm", network, capture=True)
+
+        exit_dir = self.root / "exit"
+        transit_dir = self.root / "transit"
+        exit_host = "exit.example.org"
+
+        self.enterContext(patch.object(install, "check_external_target_loop"))
+        self.enterContext(patch.object(reconfigure, "check_external_target_loop"))
+
+        # 1. Provision real exit panel and run its container on the isolated network.
+        self.directory = exit_dir
+        self.certs = exit_dir / "certs" / "live" / exit_host
+        try:
+            exit_cfg = self.install_role(
+                "exit",
+                reality=True,
+                reality_port=free_port(),
+                reality_sni=["www.example.org"],
+                reality_target="www.example.org:443",
+                direct_xhttp=False,
+                panel_domain=exit_host,
+                reality_address=exit_host,
+            )
+            lifecycle._panel_health(self.directory, exit_cfg)
+            tok_out = StringIO()
+            with redirect_stdout(tok_out):
+                lifecycle.rotate_token(self.directory, exit_cfg, "setup-3x-ui")
+            exit_token = tok_out.getvalue().split("Node API token: ", 1)[1].strip()
+            exit_path = self.database()["webBasePath"]
+        finally:
+            self.clean_installation()
+
+        exit_cname = f"{network}-exit"
+        docker(
+            "run", "-d", "--name", exit_cname, "--network", network, "--network-alias", exit_host,
+            "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
+            "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
+            "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
+            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+        )
+        self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
+        exit_ip = docker(
+            "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            exit_cname, capture=True,
+        ).stdout.strip()
+
+        # 2. Provision real transit installation (pending exits, certbot) and connect to exit via exit add.
+        self.directory = transit_dir
+        self.certs = transit_dir / "certs" / "live" / PANEL
+        self.install_role(
+            "transit",
+            reality=True,
+            reality_port=free_port(),
+            reality_sni=["www.example.org"],
+            reality_target="www.example.org:443",
+            direct_xhttp=False,
+            transit={"allow_pending_exits": True},
+        )
+        _, probe_url, _, _ = self.make_transit_job(pending=True)
+        token_file = self.root / "exit.token"
+        token_file.write_text(f"{exit_token}\n", encoding="utf-8")
+        token_file.chmod(0o600)
+
+        resolve = socket.getaddrinfo
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=lambda h, *a, **kw: resolve(exit_ip if h == exit_host else h, *a, **kw)))
+
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=transit_dir),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+            patch.object(roles, "TRANSIT_PROBE_URL", probe_url),
+            patch("setup3ui.deploy.transit._wait_for_exit", return_value=True),
+        ):
+            cli.main([
+                "exit", "add",
+                "--url", f"https://{exit_host}:{exit_cfg['panel_port']}{exit_path}",
+                "--token-file", str(token_file),
+                "--allow-private-address",
+                "--install-dir", str(transit_dir),
+                "--non-interactive",
+            ])
+
+        saved_after_add = self.saved_config()
+        self.assertFalse(saved_after_add["transit"]["allow_pending_exits"])
+        self.assertEqual(len(saved_after_add["transit"]["outbound_files"]), 1)
+        ob_file = Path(saved_after_add["transit"]["outbound_files"][0])
+        self.assertTrue(ob_file.is_file())
+        self.assertEqual(ob_file.stat().st_mode & 0o777, 0o600)
+
+        # Remove via positional slug without password (F-009 + I-004).
+        from setup3ui.panel.exit_sync import list_transit_exits
+
+        added_slug = list_transit_exits(saved_after_add)[0]["slug"]
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=transit_dir),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+        ):
+            cli.main([
+                "exit", "remove", added_slug, "--yes",
+                "--install-dir", str(transit_dir),
+                "--non-interactive",
+            ])
+        saved_after_rm = self.saved_config()
+        self.assertTrue(saved_after_rm["transit"]["allow_pending_exits"])
+        self.assertEqual(saved_after_rm["transit"]["outbound_files"], [])
+        self.assertFalse(ob_file.exists())
+
+    def test_panel_auto_hosts_and_node_sync_with_2fa(self) -> None:
+        from setup3ui.deploy import managed as managed_mod
+
+        network = f"auto-hosts-{uuid4().hex[:8]}"
+        docker("network", "create", network, capture=True)
+        self.addCleanup(docker, "network", "rm", network, capture=True)
+
+        exit_dir = self.root / "exit"
+        central_dir = self.root / "central"
+        exit_host = "exit.example.org"
+
+        self.enterContext(patch.object(install, "check_external_target_loop"))
+        self.enterContext(patch.object(reconfigure, "check_external_target_loop"))
+
+        self.directory = exit_dir
+        self.certs = exit_dir / "certs" / "live" / exit_host
+        try:
+            exit_cfg = self.install_role(
+                "exit",
+                reality=True,
+                reality_port=free_port(),
+                reality_sni=["www.example.org"],
+                reality_target="www.example.org:443",
+                direct_xhttp=True,
+                direct_xhttp_enabled=True,
+                direct_xhttp_port=free_port(),
+                panel_domain=exit_host,
+                direct_xhttp_address=exit_host,
+                xui_settings_file=self.xui_file(subEnable=False),
+            )
+            lifecycle._panel_health(self.directory, exit_cfg)
+            tok_out = StringIO()
+            with redirect_stdout(tok_out):
+                lifecycle.rotate_token(self.directory, exit_cfg, "setup-3x-ui")
+            exit_token = tok_out.getvalue().split("Node API token: ", 1)[1].strip()
+            exit_path = self.database()["webBasePath"]
+        finally:
+            self.clean_installation()
+
+        exit_cname = f"{network}-exit"
+        docker(
+            "run", "-d", "--name", exit_cname, "--network", network, "--network-alias", exit_host,
+            "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
+            "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
+            "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
+            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+        )
+        self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
+        exit_ip = docker(
+            "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            exit_cname, capture=True,
+        ).stdout.strip()
+
+        self.directory = central_dir
+        self.certs = central_dir / "certs" / "live" / PANEL
+        render_compose = install.render_compose
+
+        def include_fixture_dns(config):
+            definition = yaml.safe_load(render_compose(config))
+            panel = definition["services"]["panel"]
+            panel["extra_hosts"] = [f"{exit_host}:{exit_ip}"]
+            panel["volumes"].append(f"{self.chain}:/fixture-ca.pem:ro")
+            panel["environment"]["SSL_CERT_FILE"] = "/fixture-ca.pem"
+            return yaml.safe_dump(definition, sort_keys=False)
+
+        with patch.object(install, "render_compose", include_fixture_dns):
+            central_cfg = self.install_role("panel")
+        api = self.api(central_cfg)
+
+        # Enable real 2FA on central panel to verify F-009 works without password or 2FA prompt.
+        all_settings = api.call(SETTING_READ, {}, sensitive=True)
+        all_settings["twoFactorEnable"] = True
+        all_settings["twoFactorToken"] = "JBSWY3DPEHPK3PXP"
+        api.call(SETTING_UPDATE, all_settings, sensitive=True, write=True)
+        compose(central_dir, "restart", "panel")
+        lifecycle._panel_health(central_dir, central_cfg)
+
+        panel_node_tok = self.root / "panel-self.token"
+        tok_self_out = StringIO()
+        with redirect_stdout(tok_self_out):
+            lifecycle.rotate_token(central_dir, central_cfg, "setup-3x-ui")
+        panel_self_token = tok_self_out.getvalue().split("Node API token: ", 1)[1].strip()
+
+        token_file = self.root / "exit.token"
+        token_file.write_text(f"{exit_token}\n", encoding="utf-8")
+        token_file.chmod(0o600)
+
+        resolve = socket.getaddrinfo
+        self.enterContext(patch.object(socket, "getaddrinfo", side_effect=lambda h, *a, **kw: resolve(exit_ip if h == exit_host else h, *a, **kw)))
+
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+        ):
+            cli.main([
+                "node", "add", "--name", "exit",
+                "--url", f"https://{exit_host}:{exit_cfg['panel_port']}{exit_path}",
+                "--token-file", str(token_file),
+                "--inbound", "all",
+                "--allow-private-address",
+                "--install-dir", str(central_dir),
+                "--non-interactive",
+            ])
+
+        self.assertEqual(len(self.saved_config()["panel_nodes"]), 1)
+        # Verify both ephemeral admin auth works with 2FA AND panel's node-sync token stays valid.
+        check_api = PanelAPI(PANEL, central_cfg["panel_port"], self.database()["webBasePath"])
+        self.assertTrue(check_api.needs_two_factor())
+        check_api.use_token(panel_self_token)
+        self.assertIsInstance(check_api.call(transit.INBOUNDS, sensitive=True), list)
+
+        # Wait for adopted inbounds and verify Hosts were auto-created without subscription_hosts in config.
+        api = reconfigure._login(central_dir, central_cfg, {}, interactive=False)
+        node_row = next(r for r in api.call(f"{NODES}/list") if not r.get("transitive") and r["name"] == "exit")
+        deadline = time.monotonic() + 40
+        adopted = []
+        while time.monotonic() < deadline:
+            adopted = [e for e in api.call(transit.INBOUNDS, sensitive=True) if e.get("nodeId") == node_row["id"]]
+            if len(adopted) == 2:
+                break
+            time.sleep(0.5)
+        self.assertEqual(len(adopted), 2)
+        xhttp_row = next(e for e in adopted if e["port"] == exit_cfg["direct_xhttp_port"])
+        host_entry, = api.call(f"panel/api/hosts/byInbound/{xhttp_row['id']}")
+        self.assertEqual(host_entry["port"], exit_cfg["direct_xhttp_port"])
+
+        # Corrupt host remark and run `node sync` without --config on 2FA panel -> must reconcile back.
+        api.call(
+            f"panel/api/hosts/update/{host_entry['groupId']}",
+            host_entry | {"remark": "stale-remark"},
+            sensitive=True,
+            write=True,
+        )
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+        ):
+            cli.main(["node", "sync", "--install-dir", str(central_dir), "--non-interactive"])
+        api = reconfigure._login(central_dir, central_cfg, {}, interactive=False)
+        restored_host, = api.call(f"panel/api/hosts/byInbound/{xhttp_row['id']}")
+        self.assertEqual(restored_host["remark"], "exit")
+
+    def test_install_auto_generates_credentials_on_empty_input(self) -> None:
+        panel_port, sub_port = free_port(), free_port()
+        while panel_port == sub_port:
+            sub_port = free_port()
+        cfg = validate_config({
+            "role": "none", "domain": "example.org", "email": "ops@example.org", "https": "certbot",
+            "install_dir": str(self.directory), "panel_port": panel_port, "subscription_port": sub_port,
+            "reality": False, "direct_xhttp": False, "nftguard": {"enabled": False},
+        })
+        out = StringIO()
+        with (
+            patch("setup3ui.panel.bootstrap.os.isatty", return_value=True),
+            patch("setup3ui.deploy.install.os.isatty", return_value=True),
+            patch("builtins.input", return_value=""),
+            patch("setup3ui.panel.bootstrap.getpass.getpass", return_value=""),
+            redirect_stdout(out),
+        ):
+            install.install(cfg, port_plan(cfg), interactive=True)
+        text = out.getvalue()
+        gen_user = next(line.split("Panel username: ", 1)[1].strip() for line in text.splitlines() if "Panel username:" in line)
+        gen_pass = next(line.split("Panel password: ", 1)[1].strip() for line in text.splitlines() if "Panel password:" in line)
+        self.assertRegex(gen_user, r"^admin_[0-9a-f]{8}$")
+        saved_text = (self.directory / "config.yml").read_text(encoding="utf-8")
+        self.assertNotIn(gen_user, saved_text)
+        self.assertNotIn(gen_pass, saved_text)
+        api = PanelAPI(PANEL, panel_port, self.database()["webBasePath"])
+        api.login(gen_user, gen_pass)
+        self.assertIsInstance(api.call(transit.INBOUNDS, sensitive=True), list)

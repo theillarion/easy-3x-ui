@@ -466,3 +466,61 @@ class PinnedExitsIntegrationTests(TestCase):
         self.addCleanup(lambda: subprocess.run(["docker", "rm", "-f", fb_name], capture_output=True))
         time.sleep(1.5)
         self.assertIn(b"from-exit-a", _socks_http_get(sp_fb, "target.example.net", srv_a.server_port))
+
+        # 5. Real F-007 + F-009 + I-004: list exits, remove exit-b positionally (ephemeral admin token), verify exit-a works, then remove exit-a.
+        from setup3ui import cli
+        from setup3ui.deploy import managed as managed_mod
+
+        list_out = io.StringIO()
+        with (
+            patch.object(managed_mod, "managed_directory", return_value=transit_dir),
+            contextlib.redirect_stdout(list_out),
+        ):
+            cli.main(["exit", "list", "--json", "--install-dir", str(transit_dir)])
+        listed = json.loads(list_out.getvalue())
+        self.assertEqual([item["slug"] for item in listed], ["exit-a", "exit-b"])
+
+        with (
+            patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}),
+            patch.object(managed_mod, "operation_lock", contextlib.nullcontext),
+            patch.object(managed_mod, "managed_directory", return_value=transit_dir),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+            patch.object(reconfigure, "render_caddy", pebble_caddy),
+            patch.object(roles, "TRANSIT_PROBE_URL", f"http://127.0.0.1:{probe_srv.server_port}/probe"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli.main(["exit", "remove", "exit-b", "--yes", "--install-dir", str(transit_dir), "--non-interactive"])
+
+        time.sleep(1.5)
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}):
+            remaining_tags = {row["tag"] for row in api.call("panel/api/inbounds/list", sensitive=True)}
+        self.assertNotIn("in-8452-tcp-exit-b", remaining_tags)
+        self.assertNotIn("in-8453-xhttp-exit-b", remaining_tags)
+        self.assertIn("in-8450-tcp-exit-a", remaining_tags)
+        self.assertNotIn("exit-b.ru1.example.org", (transit_dir / "caddy-config" / "Caddyfile").read_text(encoding="utf-8"))
+        self.assertIn(b"from-exit-a", _socks_http_get(by_sni[("exit-a.ru1.example.org", "tcp")], "target.example.net", srv_a.server_port))
+
+        with (
+            patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}),
+            patch.object(managed_mod, "operation_lock", contextlib.nullcontext),
+            patch.object(managed_mod, "managed_directory", return_value=transit_dir),
+            patch.object(reconfigure, "check_dns"),
+            patch.object(reconfigure, "tcp_listeners", return_value=[]),
+            patch.object(reconfigure, "render_caddy", pebble_caddy),
+            patch.object(roles, "TRANSIT_PROBE_URL", f"http://127.0.0.1:{probe_srv.server_port}/probe"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            cli.main(["exit", "remove", "--name", "exit-a", "--yes", "--install-dir", str(transit_dir), "--non-interactive"])
+
+        final_cfg = read_config(transit_dir / "config.yml", False, installed=True)
+        self.assertTrue(final_cfg["transit"]["allow_pending_exits"])
+        self.assertEqual(final_cfg["transit"]["outbound_files"], [])
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}):
+            rt_blocked = api.call(
+                "panel/api/xray/routeTest",
+                {"ip": "1.1.1.1", "inboundTag": "in-8444-tcp", "port": 443, "network": "tcp"},
+                form=True,
+                sensitive=True,
+            )
+            self.assertEqual(rt_blocked.get("outboundTag"), "blocked")
