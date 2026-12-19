@@ -72,6 +72,7 @@ def render_caddy(
         "\temail " + config["email"],
         "\tservers :443 {",
         "\t\tprotocols h1 h2",
+        "\t\tmax_header_size 64KB",
     ]
     if config["reality"]:
         l4_routes = [

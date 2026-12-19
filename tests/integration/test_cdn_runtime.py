@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -40,19 +41,20 @@ def _https_get_local(
     path: str,
     *,
     cafile: Path,
+    extra_headers: Mapping[str, str] | None = None,
     timeout: float = 20.0,
 ) -> tuple[int, dict[str, str]]:
     """Perform an HTTPS GET against 127.0.0.1:port with SNI/Host ``host`` until Caddy cert is ready."""
     ctx = ssl.create_default_context(cafile=str(cafile))
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
+    header_lines = "".join(f"{name}: {val}\r\n" for name, val in (extra_headers or {}).items())
+    request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{header_lines}Connection: close\r\n\r\n".encode("ascii")
     while time.monotonic() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=3) as raw_sock:
                 with ctx.wrap_socket(raw_sock, server_hostname=host) as tls_sock:
-                    tls_sock.sendall(
-                        f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
-                    )
+                    tls_sock.sendall(request)
                     chunks: list[bytes] = []
                     while data := tls_sock.recv(4096):
                         chunks.append(data)
@@ -369,6 +371,16 @@ class CdnRuntimeIntegrationTests(TestCase):
         self.assertEqual(cdn_headers.get("cache-control"), "no-store, no-cache")
         self.assertEqual(cdn_headers.get("cdn-cache-control"), "no-store")
         self.assertEqual(cdn_headers.get("x-accel-buffering"), "no")
+
+        large_header_status, _ = _https_get_local(
+            origin_host,
+            443,
+            "/media/hls/tw01/index.m3u8/00000000-0000-0000-0000-000000000001/0",
+            cafile=pebble_ca,
+            extra_headers={"X-Cache-Data": "A" * 24576},
+        )
+        self.assertNotEqual(large_header_status, 431)
+        self.assertIn(large_header_status, {400, 404})
 
         site_status, site_headers = _https_get_local(origin_host, 443, "/", cafile=pebble_ca)
         self.assertEqual(site_status, 200)

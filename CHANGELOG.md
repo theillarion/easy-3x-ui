@@ -16,6 +16,10 @@
 
 ## [Unreleased]
 
+### Исправлено
+
+- В `render_caddy` в блок `servers :443` добавлена директива `max_header_size 64KB`, а в `setup3ui/assets/templates/yandex.json` лимит `scMaxEachPostBytes` снижен с `"32768"` до `"24576"` (~32 КБ в base64url), чтобы заголовки `X-Cache-Data` при XHTTP-выгрузке через Yandex Cloud CDN не упирались в `HTTP 431` Caddy и лимит HTTP/2-заголовков CDN (`I-008`).
+
 ## [0.9.0] - 2026-12-19
 
 ### Добавлено

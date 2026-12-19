@@ -17,6 +17,7 @@ class CaddyRenderTests(TestCase):
     def test_transit_local_mode_renders_loopback_target_and_port80_redirect(self) -> None:
         config = validate_config(self.base)
         caddyfile = render_caddy(config)
+        self.assertIn("servers :443 {\n\t\tprotocols h1 h2\n\t\tmax_header_size 64KB\n", caddyfile)
         self.assertIn("@reality tls sni ru1.example.org", caddyfile)
         self.assertIn("servers 127.0.0.1:9443 {\n\t\tprotocols h1 h2\n\t}", caddyfile)
         self.assertIn("http://ru1.example.org {\n\tredir https://{host}{uri} 308\n}", caddyfile)

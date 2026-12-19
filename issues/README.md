@@ -5,6 +5,8 @@
 ```text
 issues/
 ├── README.md
+├── caddy-header-limit-431-yandex-upload/
+│   └── README.md
 ├── config-flag-disables-interactive/
 │   └── README.md
 ├── exit-remove-deleted-inbound-scope/
@@ -30,6 +32,7 @@ issues/
 - `I-005` · [Ошибка `node sync`: `nodes.py` не принимает переименованные 3x-ui инбаунды `n<nodeId>-in-<port>-tcp`](node-sync-adopted-inbound-tags/README.md) · Решено
 - `I-006` · [Несогласованный регистр имён узлов в `node add` и проверках `panel_nodes`](node-name-case-inconsistency/README.md) · Открыто
 - `I-007` · [Конфликт ролевых правил скрыт за `[redacted]` и срабатывает до переименования `aliases`](role-drift-redacted-before-aliases/README.md) · Открыто
+- `I-008` · [Caddy возвращает `HTTP 431` на XHTTP-выгрузке через Yandex CDN (заголовок `X-Cache-Data` > 17 КБ)](caddy-header-limit-431-yandex-upload/README.md) · Решено
 
 ## Как добавить проблему
 

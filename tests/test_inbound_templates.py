@@ -268,6 +268,9 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(tw_xhttp["scMaxEachPostBytes"], "400000-800000")
         self.assertEqual(tw_xhttp["xPaddingHeader"], "X-Request-ID")
 
+        yandex = json.loads((ASSETS / "templates" / "yandex.json").read_text(encoding="utf-8"))
+        self.assertEqual(yandex["streamSettings"]["xhttpSettings"]["scMaxEachPostBytes"], "24576")
+
     def test_cdn_default_remarks_for_transit_non_transit_and_overrides(self) -> None:
         self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")
         self.assertEqual(inbounds.default_cdn_remark("yandex"), "CDN (Yandex)")

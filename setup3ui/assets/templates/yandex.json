@@ -47,7 +47,7 @@
         "hKeepAlivePeriod": 20000
       },
       "uplinkDataKey": "X-Cache-Data",
-      "scMaxEachPostBytes": "32768",
+      "scMaxEachPostBytes": "24576",
       "scMinPostsIntervalMs": "10",
       "uplinkChunkSize": 16384
     }
