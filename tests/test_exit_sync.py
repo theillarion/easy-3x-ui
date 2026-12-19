@@ -694,3 +694,37 @@ class ExitSyncTests(TestCase):
         ):
             reconfigure.apply_config(self.root, deepcopy(desired_one), desired_none, {}, interactive=False, allow_remove_pinned=True)
         self.assertEqual([i["tag"] for i in live_inbounds], ["in-8444-tcp", "in-8446-xhttp"])
+
+    def test_cli_exit_remove_positional_and_name_conflict(self) -> None:
+        install_dir = self.root / "transit"
+        install_dir.mkdir()
+        en1_path = install_dir / "outbounds" / "transit-en1.json"
+        en1_path.parent.mkdir()
+        en1_path.write_text(
+            json.dumps({
+                "tag": "transit-en1", "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "a.com"}},
+            }),
+            encoding="utf-8",
+        )
+        one_cfg = validate_config({
+            "role": "transit", "install_dir": str(install_dir), "domain": "ru1.example.org", "email": "ops@example.org",
+            "transit": {"outbound_files": [str(en1_path)]},
+        })
+        with (
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
+            patch.object(cli, "read_config", return_value=one_cfg),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply_mock,
+        ):
+            cli.main(["exit", "remove", "en1", "--yes", "--install-dir", str(install_dir), "--non-interactive"])
+        self.assertTrue(apply_mock.call_args.kwargs["allow_remove_pinned"])
+
+        with (
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
+            patch.object(cli, "read_config", return_value=one_cfg),
+            self.assertRaises(SystemExit),
+        ):
+            cli.main(["exit", "remove", "en1", "--name", "en2", "--yes", "--install-dir", str(install_dir)])

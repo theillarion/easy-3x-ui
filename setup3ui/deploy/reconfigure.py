@@ -1,6 +1,7 @@
 """Apply domain and inbound changes to a managed installation."""
 
 import getpass
+import re
 import subprocess
 import sys
 import time
@@ -49,10 +50,45 @@ TRANSPORT_KEYS = REALITY_SNI_KEYS | {"direct_xhttp_path", "reality_address"}
 LOCKED_TRANSIT_KEYS = {"direct_xhttp_path", "reality_address", "inbound_templates"}
 
 
+LOCAL_ADMIN_TOKEN_NAME = "setup-3x-ui-cli"
+_API_TOKEN_RE = re.compile(r"(?m)^apiToken:\s*([A-Za-z0-9._~+/-]+=*)\s*$")
+
+
+def _mint_local_admin_token(directory: Path) -> str | None:
+    """Request an ephemeral admin API token directly from the running 3x-ui container."""
+    try:
+        result = compose(
+            directory,
+            "exec",
+            "-T",
+            "panel",
+            "/app/x-ui",
+            "setting",
+            "-getApiToken",
+            "-tokenName",
+            LOCAL_ADMIN_TOKEN_NAME,
+            "-tokenScope",
+            "admin",
+            capture=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return None
+    stdout = getattr(result, "stdout", None)
+    if not isinstance(stdout, str):
+        return None
+    match = _API_TOKEN_RE.search(stdout)
+    return match.group(1) if match else None
+
+
 def _login(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *, interactive: bool) -> PanelAPI:
     database = settings(directory / "db" / "x-ui.db")
     port = 443 if config["https"] == "caddy" else config["panel_port"]
     api = PanelAPI(config["panel_domain"], port, database.get("webBasePath") or "/")
+    token = _mint_local_admin_token(directory)
+    if token:
+        api.use_token(token)
+        return api
     username, password = auth.get("admin_username"), auth.get("admin_password")
     if interactive and sys.stdin.isatty():
         if not isinstance(username, str) or not username:

@@ -86,6 +86,10 @@ class PanelAPI:
         finally:
             self.connection.close()
 
+    def use_token(self, token: str) -> None:
+        """Authenticate subsequent requests with an ephemeral Bearer API token."""
+        self.headers["Authorization"] = f"Bearer {token}"
+
     def login(self, username: str, password: str, two_factor: str = "") -> None:
         self._csrf()
         self.call("login", {"username": username, "password": password, "twoFactorCode": two_factor})

@@ -697,6 +697,7 @@ def _exit_command(argv: list[str], prog: str) -> None:
     ls.add_argument("--json", action="store_true", help="Print configured exits as JSON.")
 
     rm = commands.add_parser("remove", help="Disconnect an exit node from this transit installation.")
+    rm.add_argument("target", nargs="?", help="Exit short name (slug), domain, or outbound tag.")
     rm.add_argument("--name", help="Exit short name (slug), domain, or outbound tag.")
     rm.add_argument("--yes", action="store_true", help="Confirm exit removal without prompting.")
     rm.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
@@ -775,8 +776,11 @@ def _exit_command(argv: list[str], prog: str) -> None:
             exits = list_transit_exits(current)
             if not exits:
                 raise ValueError("No exit nodes are configured on this transit installation.")
-            if args.name:
-                target = resolve_exit_target(current, args.name)
+            if args.target and args.name and args.target != args.name:
+                raise ValueError("Specify the exit name either positionally or with --name, not both.")
+            requested_name = args.name or args.target
+            if requested_name:
+                target = resolve_exit_target(current, requested_name)
             else:
                 if not can_prompt:
                     raise ValueError("Specify --name when removing an exit non-interactively.")

@@ -396,6 +396,31 @@ class ReconfigureTests(TestCase):
             self.authenticate(self.root, config, {"domain": "example.org"}, interactive=True)
         factory.return_value.login.assert_called_once_with("admin", "secret", "654321")
 
+    def test_login_prefers_ephemeral_admin_token_and_falls_back_on_error(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+
+        config = self.current | {"https": "certbot"}
+        with (
+            patch.object(reconfigure, "settings", return_value={"webBasePath": "/p/"}),
+            patch.object(reconfigure, "PanelAPI") as factory,
+            patch.object(
+                reconfigure, "compose",
+                return_value=SimpleNamespace(stdout="apiToken: EphemeralAdminToken_123\n"),
+            ) as compose_mock,
+        ):
+            api = self.authenticate(self.root, config, {}, interactive=False)
+        self.assertIs(api, factory.return_value)
+        factory.return_value.use_token.assert_called_once_with("EphemeralAdminToken_123")
+        factory.return_value.login.assert_not_called()
+        self.assertIn("-tokenScope", compose_mock.call_args.args)
+        self.assertIn("admin", compose_mock.call_args.args)
+
+        with patch.object(reconfigure, "compose", side_effect=subprocess.CalledProcessError(1, "docker")):
+            self.assertIsNone(reconfigure._mint_local_admin_token(self.root))
+        with patch.object(reconfigure, "compose", return_value=SimpleNamespace(stdout="no token here")):
+            self.assertIsNone(reconfigure._mint_local_admin_token(self.root))
+
     def test_transport_changes_keep_clients_and_reality_keys_when_restarting_xray(self) -> None:
         current = self.current | {
             "reality": True, "direct_xhttp": True, "reality_tag": "tcp-existing",

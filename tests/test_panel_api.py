@@ -127,6 +127,20 @@ class PanelApiTests(TestCase):
         with self.assertRaises(PanelResponseUnavailable):
             self.api.call("panel/api/xray/")
 
+    def test_use_token_sends_bearer_authorization_without_login(self) -> None:
+        self.connection.getresponse.side_effect = [
+            self.response({"success": True, "obj": []}),
+            self.response({"success": True, "obj": {"ok": True}}),
+        ]
+        self.api.use_token("ephemeral-admin-token")
+        self.api.call("panel/api/inbounds/list")
+        self.api.call("panel/api/inbounds/add", {"port": 443}, write=True)
+        get_call, post_call = (c.args for c in self.connection.request.call_args_list)
+        self.assertEqual(get_call[0], "GET")
+        self.assertEqual(get_call[3]["Authorization"], "Bearer ephemeral-admin-token")
+        self.assertEqual(post_call[0], "POST")
+        self.assertEqual(post_call[3]["Authorization"], "Bearer ephemeral-admin-token")
+
 
 
 class PanelTlsConnectionTests(TestCase):
