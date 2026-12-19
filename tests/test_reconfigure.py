@@ -787,7 +787,7 @@ class ReconfigureTests(TestCase):
             added_calls = [c.args[1] for c in api.call.call_args_list if c.args[0] == "panel/api/inbounds/add"]
             self.assertEqual(len(added_calls), 1)
             self.assertEqual(added_calls[0]["tag"], "in-8080-xhttp-cdn-timeweb")
-            self.assertEqual(added_calls[0]["remark"], "🇪🇺 AUTO CDN (Timeweb)")
+            self.assertEqual(added_calls[0]["remark"], "🇪🇺 AUTO MOBILE 📱 (Timeweb)")
             caddy_text = self.caddyfile.read_text(encoding="utf-8")
             self.assertIn("node.ru1.example.org {", caddy_text)
             self.assertIn('Cache-Control "no-store, no-cache"', caddy_text)

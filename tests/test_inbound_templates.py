@@ -272,14 +272,14 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")
         self.assertEqual(inbounds.default_cdn_remark("yandex"), "CDN (Yandex)")
         self.assertEqual(inbounds.default_cdn_remark("timeweb"), "CDN (Timeweb)")
-        self.assertEqual(inbounds.default_cdn_remark("selectel", role="transit"), "🇪🇺 AUTO CDN (Selectel)")
-        self.assertEqual(inbounds.default_cdn_remark("yandex", role="transit"), "🇪🇺 AUTO CDN (Yandex)")
-        self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO CDN (Timeweb)")
+        self.assertEqual(inbounds.default_cdn_remark("selectel", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Selectel)")
+        self.assertEqual(inbounds.default_cdn_remark("yandex", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Yandex)")
+        self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Timeweb)")
 
         for provider, expected in (
-            ("selectel", "🇪🇺 AUTO CDN (Selectel)"),
-            ("yandex", "🇪🇺 AUTO CDN (Yandex)"),
-            ("timeweb", "🇪🇺 AUTO CDN (Timeweb)"),
+            ("selectel", "🇪🇺 AUTO MOBILE 📱 (Selectel)"),
+            ("yandex", "🇪🇺 AUTO MOBILE 📱 (Yandex)"),
+            ("timeweb", "🇪🇺 AUTO MOBILE 📱 (Timeweb)"),
         ):
             backend = {"provider": provider, "edge": "edge.example.org", "origin": "node.example.org", "port": 8080, "path": "/media/hls/a/index.m3u8"}
             self.assertEqual(inbounds._cdn(backend, {"role": "transit"})["remark"], expected)

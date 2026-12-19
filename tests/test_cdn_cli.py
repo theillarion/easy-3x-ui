@@ -71,7 +71,7 @@ class CdnCliTests(TestCase):
         )
         self.assertEqual(allocate_cdn_port(two_cdns), 8082)
         items = list_cdns(two_cdns)
-        self.assertEqual([item["remark"] for item in items], ["🇪🇺 AUTO CDN (Selectel)", "🇪🇺 AUTO CDN (Yandex)"])
+        self.assertEqual([item["remark"] for item in items], ["🇪🇺 AUTO MOBILE 📱 (Selectel)", "🇪🇺 AUTO MOBILE 📱 (Yandex)"])
 
         with self.assertRaisesRegex(ValueError, "Specify --edge or --port"):
             resolve_cdn_target(two_cdns)
@@ -127,7 +127,7 @@ class CdnCliTests(TestCase):
         )
         self.config_path.write_text(yaml.safe_dump(with_cdn), encoding="utf-8")
         cli.main(["cdn", "list", "--install-dir", str(self.root)])
-        self.assertIn("timeweb | tw.example.org -> node.ru1.example.org:8080/media/hls/a1/index.m3u8 | 🇪🇺 AUTO CDN (Timeweb)", self.stdout.getvalue())
+        self.assertIn("timeweb | tw.example.org -> node.ru1.example.org:8080/media/hls/a1/index.m3u8 | 🇪🇺 AUTO MOBILE 📱 (Timeweb)", self.stdout.getvalue())
 
         self.stdout.seek(0)
         self.stdout.truncate(0)

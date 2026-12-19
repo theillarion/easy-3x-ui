@@ -269,7 +269,7 @@ def default_cdn_remark(provider: str, *, role: str | None = None) -> str:
     """Return the default inbound remark for a CDN backend."""
     label = CDN_PROVIDER_LABELS.get(provider, provider.title())
     if role == "transit":
-        return f"🇪🇺 AUTO CDN ({label})"
+        return f"🇪🇺 AUTO MOBILE 📱 ({label})"
     return f"CDN ({label})"
 
 
