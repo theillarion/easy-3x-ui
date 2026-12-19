@@ -16,6 +16,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
 ### Добавлено
 
 - Поддержка CDN-провайдера `timeweb`: встроенный шаблон `setup3ui/assets/templates/timeweb.json` (`GET` + `body`, `session`/`part` в query, `X-Request-ID`, `xmux`), валидация в `config.py` и выбор в интерактивном мастере (`F-011`).
