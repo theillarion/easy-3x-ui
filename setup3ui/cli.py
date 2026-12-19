@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -542,8 +542,8 @@ def _client_command(argv: list[str], prog: str) -> None:
     parser = argparse.ArgumentParser(prog=f"{prog} client", description="Manage VLESS clients.")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="Create a client or attach an existing client to more inbounds.")
-    add.add_argument("--name", required=True, help="Client name shown in 3x-ui.")
-    add.add_argument("--inbound", action="append", required=True, help="Repeat for each tag, or use all.")
+    add.add_argument("--name", help="Client name shown in 3x-ui.")
+    add.add_argument("--inbound", action="append", default=None, help="Repeat for each tag, or use all (default: all).")
     add.add_argument("--flow", choices=FLOW_CHOICES, help="Client flow. New clients default to xtls-rprx-vision.")
     add.add_argument("--export-outbound", type=Path, help="Write an Xray outbound to this absolute JSON path.")
     add.add_argument("--export-inbound", help="Tag of the selected inbound to export.")
@@ -559,6 +559,15 @@ def _client_command(argv: list[str], prog: str) -> None:
             raise ValueError("--export-outbound requires an absolute JSON file path in an existing directory.")
         if args.export_inbound and not args.export_outbound:
             raise ValueError("--export-inbound requires --export-outbound.")
+        can_prompt = sys.stdin.isatty() and not args.non_interactive
+        client_name = args.name
+        if not client_name:
+            if not can_prompt:
+                raise ValueError("Specify --name when adding a client non-interactively.")
+            client_name = input("Client name: ").strip()
+            if not client_name:
+                raise ValueError("Client name is required.")
+        inbounds = args.inbound or ["all"]
         with operation_lock():
             directory = managed_directory(args.install_dir)
             config = read_config(directory / "config.yml", False, installed=True)
@@ -567,11 +576,34 @@ def _client_command(argv: list[str], prog: str) -> None:
                 raise ValueError("Authentication YAML must be a mapping.")
             api = _login(directory, config, auth, interactive=not args.non_interactive)
             prepare_client(
-                api, config, args.name, args.inbound,
+                api, config, client_name, inbounds,
                 export_path=args.export_outbound, export_tag=args.export_inbound, flow=args.flow,
             ).apply(api)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Error: {exc}\n")
+
+
+def _select_registered_node(api: Any, config: Mapping[str, Any], verb: str) -> tuple[str, str | None]:
+    from setup3ui.panel.nodes import _node_rows, validate_node_name
+
+    configured = {
+        str(item["name"]): str(item.get("url") or "")
+        for item in config.get("panel_nodes") or ()
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str)
+    }
+    names = [row["name"] for row in _node_rows(api) if isinstance(row.get("name"), str) and row["name"]]
+    if not names:
+        names = list(configured)
+    if not names:
+        raise ValueError("No direct nodes are registered on this panel.")
+    for idx, item in enumerate(names, 1):
+        suffix = f" ({configured[item]})" if item in configured and configured[item] else ""
+        print(f"{idx}. {item}{suffix}")
+    choice = input(f"Node number to {verb}: ").strip()
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(names):
+        raise ValueError("Choose a node number from the list.")
+    selected = validate_node_name(names[int(choice) - 1], "node")
+    return selected, configured.get(selected) or None
 
 
 def _node_command(argv: list[str], prog: str) -> None:
@@ -583,7 +615,13 @@ def _node_command(argv: list[str], prog: str) -> None:
     )
     from setup3ui.deploy.managed import managed_directory, operation_lock
     from setup3ui.deploy.reconfigure import _login
-    from setup3ui.panel.nodes import node_options, validate_node_name
+    from setup3ui.panel.exit_sync import (
+        derive_node_name_from_url,
+        resolve_remote_node_token,
+        save_node_token_file,
+        validate_exit_url,
+    )
+    from setup3ui.panel.nodes import node_options, read_token, validate_node_name
 
     parser = argparse.ArgumentParser(prog=f"{prog} node", description="Manage direct 3x-ui nodes.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -592,10 +630,11 @@ def _node_command(argv: list[str], prog: str) -> None:
         ("replace", "Replace an existing direct node registration (e.g., after reinstalling the node)."),
     ):
         sub = commands.add_parser(name, help=help_text)
-        sub.add_argument("--name", required=True)
-        sub.add_argument("--url", required=True, help="HTTPS address including the node's panel base path.")
-        sub.add_argument("--token-file", required=True, help="Absolute path to the node's private API token file.")
-        sub.add_argument("--inbound", action="append", required=True, help="Repeat local tags, or use all.")
+        sub.add_argument("--name", help="Node name (defaults to host label on add).")
+        sub.add_argument("--url", help="HTTPS address including the node's panel base path.")
+        sub.add_argument("--token-file", type=Path, help="Absolute path to the node's private API token file.")
+        sub.add_argument("--auth-file", type=Path, help="YAML containing remote admin_username and admin_password.")
+        sub.add_argument("--inbound", action="append", default=None, help="Repeat local tags, or use all (default: all).")
         sub.add_argument("--allow-private-address", action="store_true")
         if name == "replace":
             sub.add_argument(
@@ -607,8 +646,12 @@ def _node_command(argv: list[str], prog: str) -> None:
         sub.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
         sub.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
 
+    ls = commands.add_parser("list", help="List direct nodes configured on this central panel.")
+    ls.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    ls.add_argument("--json", action="store_true", help="Print configured nodes as JSON.")
+
     remove = commands.add_parser("remove", help="Remove a direct node and its synced inbounds.")
-    remove.add_argument("--name", required=True)
+    remove.add_argument("--name", help="Node name to remove.")
     remove.add_argument("--yes", action="store_true", help="Confirm node removal without prompting.")
     remove.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
     remove.add_argument("--config", type=Path, help="YAML containing the central panel credentials.")
@@ -622,40 +665,106 @@ def _node_command(argv: list[str], prog: str) -> None:
 
     args = parser.parse_args(argv)
     try:
-        if args.command == "remove":
-            node_name = validate_node_name(args.name, "node")
-            options = None
-        elif args.command == "sync":
-            node_name = validate_node_name(args.name, "node") if args.name else None
-            options = None
-        else:
-            options = node_options({
-                "name": args.name, "url": args.url, "token_file": args.token_file,
-                "inbounds": args.inbound, "allow_private_address": args.allow_private_address,
-            }, "node")
-            node_name = options["name"]
         with operation_lock():
             directory = managed_directory(args.install_dir)
             config = read_config(directory / "config.yml", False, installed=True)
             if config["role"] != "panel":
                 raise ValueError("Manage nodes on the installation with role: panel.")
+            if args.command == "list":
+                panel_nodes = list(config.get("panel_nodes") or ())
+                if args.json:
+                    print(json.dumps(panel_nodes, indent=2, ensure_ascii=False))
+                elif not panel_nodes:
+                    print("No nodes configured.")
+                else:
+                    for item in panel_nodes:
+                        inbounds_label = ", ".join(item.get("inbounds") or ["all"])
+                        print(f"{item['name']} | {item['url']} | {inbounds_label} | {item['token_file']}")
+                return
+
+            can_prompt = sys.stdin.isatty() and not args.non_interactive
             auth = read_config_yaml(args.config) if args.config else {}
             if not isinstance(auth, dict):
                 raise ValueError("Authentication YAML must be a mapping.")
-            can_prompt = sys.stdin.isatty() and not args.non_interactive
             api = _login(directory, config, auth, interactive=not args.non_interactive)
-            if args.command == "add":
-                assert options is not None
-                add_panel_node(directory, config, api, options)
-            elif args.command == "sync":
+
+            if args.command == "sync":
+                node_name = validate_node_name(args.name, "node") if args.name else None
                 sync_panel_nodes(directory, config, api, name=node_name)
-            elif args.command == "remove":
-                assert node_name is not None
+                return
+
+            if args.command == "remove":
+                if args.name:
+                    node_name = validate_node_name(args.name, "node")
+                else:
+                    if not can_prompt:
+                        raise ValueError("Specify --name when removing a node non-interactively.")
+                    node_name, _ = _select_registered_node(api, config, "remove")
                 remove_panel_node(
                     directory, config, api, node_name, interactive=can_prompt, confirmed=args.yes,
                 )
+                return
+
+            # add or replace
+            if args.token_file and args.auth_file:
+                raise ValueError("Pass either --token-file or --auth-file, not both.")
+            hint_url: str | None = None
+            node_name: str | None = validate_node_name(args.name, "node") if args.name else None
+            if args.command == "replace":
+                if node_name is None:
+                    if not can_prompt:
+                        raise ValueError("Specify --name when replacing a node non-interactively.")
+                    node_name, hint_url = _select_registered_node(api, config, "replace")
+                else:
+                    for item in config.get("panel_nodes") or ():
+                        if isinstance(item, Mapping) and item.get("name") == node_name:
+                            hint_url = str(item.get("url") or "") or None
+                            break
+
+            raw_url = args.url
+            if not raw_url:
+                if not can_prompt:
+                    raise ValueError("Specify --url when running non-interactively.")
+                prompt = f"New node panel URL [{hint_url}]: " if hint_url else "Node panel URL: "
+                raw_url = input(prompt).strip() or (hint_url or "")
+                if not raw_url:
+                    raise ValueError("Node panel URL is required.")
+
+            if args.command == "add" and node_name is None:
+                default_name = derive_node_name_from_url(raw_url)
+                if can_prompt:
+                    entered = input(f"Node name [{default_name}]: ").strip()
+                    node_name = validate_node_name(entered or default_name, "node")
+                else:
+                    node_name = validate_node_name(default_name, "node")
+            assert node_name is not None
+
+            inbounds = args.inbound or ["all"]
+            if args.token_file:
+                token_path = str(args.token_file)
+                normalized_url = raw_url
             else:
-                assert options is not None
+                normalized_url = validate_exit_url(raw_url, allow_private_address=args.allow_private_address)
+                token, _ = resolve_remote_node_token(
+                    normalized_url,
+                    token_file=None,
+                    auth_file=args.auth_file,
+                    interactive=can_prompt,
+                    read_token_fn=read_token,
+                    read_yaml_fn=read_config_yaml,
+                )
+                token_path = str(save_node_token_file(directory, node_name, token))
+
+            options = node_options({
+                "name": node_name,
+                "url": normalized_url,
+                "token_file": token_path,
+                "inbounds": inbounds,
+                "allow_private_address": args.allow_private_address,
+            }, "node")
+            if args.command == "add":
+                add_panel_node(directory, config, api, options)
+            else:
                 replace_panel_node(
                     directory, config, api, options, interactive=can_prompt, confirmed=args.yes,
                     reattach_clients=not args.no_reattach_clients,
@@ -683,7 +792,7 @@ def _exit_command(argv: list[str], prog: str) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
 
     add = commands.add_parser("add", help="Connect an exit node via its panel URL and apply transit config.")
-    add.add_argument("--url", required=True, help="HTTPS address including the exit node's panel base path.")
+    add.add_argument("--url", help="HTTPS address including the exit node's panel base path.")
     add.add_argument("--token-file", type=Path, help="Private file containing the exit node's Node API token.")
     add.add_argument("--auth-file", type=Path, help="YAML containing exit admin_username and admin_password.")
     add.add_argument("--allow-private-address", action="store_true")
@@ -697,7 +806,6 @@ def _exit_command(argv: list[str], prog: str) -> None:
     ls.add_argument("--json", action="store_true", help="Print configured exits as JSON.")
 
     rm = commands.add_parser("remove", help="Disconnect an exit node from this transit installation.")
-    rm.add_argument("target", nargs="?", help="Exit short name (slug), domain, or outbound tag.")
     rm.add_argument("--name", help="Exit short name (slug), domain, or outbound tag.")
     rm.add_argument("--yes", action="store_true", help="Confirm exit removal without prompting.")
     rm.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
@@ -735,7 +843,14 @@ def _exit_command(argv: list[str], prog: str) -> None:
                 raise ValueError("Authentication YAML must be a mapping.")
 
             if args.command == "add":
-                url = validate_exit_url(args.url, allow_private_address=args.allow_private_address)
+                raw_url = args.url
+                if not raw_url:
+                    if not can_prompt:
+                        raise ValueError("Specify --url when running non-interactively.")
+                    raw_url = input("Exit panel URL: ").strip()
+                    if not raw_url:
+                        raise ValueError("Exit panel URL is required.")
+                url = validate_exit_url(raw_url, allow_private_address=args.allow_private_address)
                 _, transit_ob, warp_ob = fetch_exit_outbounds_interactive(
                     url,
                     token_file=args.token_file,
@@ -776,11 +891,8 @@ def _exit_command(argv: list[str], prog: str) -> None:
             exits = list_transit_exits(current)
             if not exits:
                 raise ValueError("No exit nodes are configured on this transit installation.")
-            if args.target and args.name and args.target != args.name:
-                raise ValueError("Specify the exit name either positionally or with --name, not both.")
-            requested_name = args.name or args.target
-            if requested_name:
-                target = resolve_exit_target(current, requested_name)
+            if args.name:
+                target = resolve_exit_target(current, args.name)
             else:
                 if not can_prompt:
                     raise ValueError("Specify --name when removing an exit non-interactively.")

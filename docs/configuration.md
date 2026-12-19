@@ -37,9 +37,13 @@
 Отдельный узел можно зарегистрировать штатной командой на сервере с ролью `panel`.
 
 ```bash
+sudo setup-3x-ui node add
 sudo setup-3x-ui node add --name EN1 \
   --url https://en-panel.example.org/example-panel-path/ \
   --token-file /root/node-tokens/en1.token --inbound all
+sudo setup-3x-ui node add --url https://en-panel.example.org/example-panel-path/ \
+  --auth-file /root/en1-auth.yml --non-interactive
+sudo setup-3x-ui node list
 ```
 
 Для установки из YAML добавь в основной конфиг панели список прямых узлов.
@@ -70,17 +74,21 @@ sudo setup-3x-ui node replace --name RU1 \
   --url https://ru-panel.example.org/new-panel-path/ \
   --token-file /root/node-tokens/ru1.token --inbound all --yes
 
+sudo setup-3x-ui node list [--json]
 sudo setup-3x-ui node remove --name RU1 --yes
 
 sudo setup-3x-ui node sync
 sudo setup-3x-ui node sync --name RU1
 ```
 
+- `node add` и `node replace` в интерактивном режиме работают вообще без флагов (недостающие `--url`, `--name`, токен или логин/пароль/2FA запрашиваются в терминале, `--inbound` по умолчанию `all`), а в `--non-interactive` принимают `--url`, `--token-file` или `--auth-file` (YAML с `admin_username`/`admin_password`, опционально `two_factor_code`) и необязательный `--name`. При авторизации по токену из терминала или через `--auth-file` установщик сам выпускает `node-sync` токен через API 3x-ui и сохраняет его в `/opt/3x-ui/tokens/<name>.token` (`0600`).
 - `node add` регистрирует узел, сохраняет его в `panel_nodes` в `/opt/3x-ui/config.yml` и автоматически настраивает публичные `Hosts` через `node-sync` API узла (штатные теги `in-*-tcp`, `in-*-xhttp`, `in-*-tcp-warp`, `in-*-tcp-<slug>`, `in-*-xhttp-<slug>`; ручные инбаунды не затрагиваются).
+- `node list [--json]` выводит список узлов из `panel_nodes`.
 - `node sync` (без `--name` — для всех узлов из `panel_nodes`, с `--name` — для выбранного узла) синхронизирует инбаунды и обновляет их `Hosts` без полного `install --config` и без изменения привязок клиентов.
-- `node replace` до любых записей проверяет новый узел и снимает привязки клиентов к старым инбаундам, затем удаляет старую регистрацию и её синхронизированные входы, регистрирует новый узел, применяет `subscription_hosts` для этого узла и автоматически перепривязывает клиентов к новым входам с теми же тегами (сохраняя UUID и URL подписки; для пропуска используй `--no-reattach-clients`). Если `panel_nodes` в `/opt/3x-ui/config.yml` содержит этот узел, запись обновляется. При совпадении GUID выполняется обновление на месте без пересоздания входов.
-- `node remove` удаляет прямой узел и его синхронизированные входы на панели, а также убирает запись с этим именем из `panel_nodes` в `/opt/3x-ui/config.yml`.
+- `node replace` до любых записей проверяет новый узел и снимает привязки клиентов к старым инбаундам, затем удаляет старую регистрацию и её синхронизированные входы, регистрирует новый узел, применяет `subscription_hosts` для этого узла и автоматически перепривязывает клиентов к новым входам с теми же тегами (сохраняя UUID и URL подписки; для пропуска используй `--no-reattach-clients`). Без `--name` в терминале предлагает выбрать узел из списка. При совпадении GUID выполняется обновление на месте без пересоздания входов.
+- `node remove` (без `--name` в терминале предлагает выбрать узел по номеру) удаляет прямой узел и его синхронизированные входы на панели, а также убирает запись с этим именем из `panel_nodes` в `/opt/3x-ui/config.yml`.
 - Без флага `--yes` `node replace` и `node remove` (кроме обновления на месте при том же GUID) запрашивают подтверждение в терминале.
+- Для локальной авторизации на самой `panel` команды `node` и `client` используют эфемерный `admin`-токен `setup-3x-ui-cli` с фолбэком на `--config` или ввод логина/пароля/2FA.
 
 При чистой установке, повторном применении и сбросе `panel` список `panel_nodes` обрабатывается перед `subscription_hosts`. При указании `subscription_hosts` его параметры (адрес, нестандартные порты) имеют приоритет над автообнаружением, а новые штатные инбаунды дополняются автоматически. При восстановлении SQLite используются узлы из бэкапа. Команды `node add`, `node sync`, `node replace` и `node remove` запрашивают учётные данные центральной панели или читают их из `--config`, как `client add`.
 
@@ -164,15 +172,16 @@ sudo setup-3x-ui exit list
 sudo setup-3x-ui exit remove
 ```
 
-- `exit add --url <url>` принимает либо `Node API token` (`--token-file`, или ввод в терминале), либо логин/пароль/2FA (`--auth-file`, или ввод в терминале; при `--auth-file` без кода 2FA в живом терминале код запрашивается интерактивно). Команда сама сохраняет `transit-<node>.json` и `warp-<node>.json` в `outbounds/` (`0600`), дописывает их в `/opt/3x-ui/config.yml` и применяет конфигурацию (для `--non-interactive` креды локальной панели задаются через `--config`).
+- `exit add [--url <url>]` в интерактивном режиме спрашивает URL (если не передан), затем принимает либо `Node API token` (`--token-file`, или ввод в терминале), либо логин/пароль/2FA (`--auth-file`, или ввод в терминале; при `--auth-file` без кода 2FA в живом терминале код запрашивается интерактивно). Команда сама сохраняет `transit-<node>.json` и `warp-<node>.json` в `outbounds/` (`0600`), дописывает их в `/opt/3x-ui/config.yml` и применяет конфигурацию (для `--non-interactive` обязателен `--url`, а креды локальной панели при необходимости задаются через `--config`).
 - `exit list` выводит подключённые `exit`-ноды, их адреса, маршруты (`direct`, `warp`) и локальные порты.
-- `exit remove [имя]` без имени в терминале предлагает выбрать узел по номеру, либо принимает имя позиционно (`setup-3x-ui exit remove en3`) или через `--name` (`slug`, домен или тег `transit-<node>`). Удаляет инбаунды, правила, Caddy-маршрут и сохранённые файлы без сдвига портов оставшихся `exit`-нод; при удалении последней `exit`-ноды переводит транзит в защитную блокировку (`allow_pending_exits: true`). Локальная авторизация на панели выполняется автоматически через эфемерный admin-токен (`setup-3x-ui-cli`) с фолбэком на логин/пароль/2FA.
+- `exit remove [--name <имя>]` без `--name` в терминале предлагает выбрать узел по номеру, либо принимает `--name` (`slug`, домен или тег `transit-<node>`). Удаляет инбаунды, правила, Caddy-маршрут и сохранённые файлы без сдвига портов оставшихся `exit`-нод; при удалении последней `exit`-ноды переводит транзит в защитную блокировку (`allow_pending_exits: true`). Локальная авторизация на панели выполняется автоматически через эфемерный admin-токен (`setup-3x-ui-cli`) с фолбэком на логин/пароль/2FA.
 
 ## Создание клиента командой
 
 Новые клиенты получают `xtls-rprx-vision` по умолчанию. Флаг `--flow xtls-rprx-vision` или `--flow none` меняет Flow клиента, сохраняя его UUID. Без флага существующий клиент сохраняет прежний Flow.
 
 ```bash
+sudo setup-3x-ui client add
 sudo setup-3x-ui client add --name ru1-transit --inbound in-8444-tcp
 sudo setup-3x-ui client add --name test-client --inbound in-8444-tcp --inbound in-8443-xhttp
 sudo setup-3x-ui client add --name test-client --inbound all

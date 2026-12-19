@@ -490,7 +490,7 @@ class PinnedExitsIntegrationTests(TestCase):
             patch.object(roles, "TRANSIT_PROBE_URL", f"http://127.0.0.1:{probe_srv.server_port}/probe"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            cli.main(["exit", "remove", "exit-b", "--yes", "--install-dir", str(transit_dir), "--non-interactive"])
+            cli.main(["exit", "remove", "--name", "exit-b", "--yes", "--install-dir", str(transit_dir), "--non-interactive"])
 
         time.sleep(1.5)
         with patch.dict(os.environ, {"SSL_CERT_FILE": str(pebble_ca)}):

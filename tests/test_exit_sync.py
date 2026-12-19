@@ -115,6 +115,7 @@ class ExitSyncTests(TestCase):
             exit_sync,
             "_remote_session_request",
             side_effect=[
+                ({"success": True, "obj": "csrf-before"}, MagicMock()),
                 ({"success": True, "obj": True}, MagicMock()),
                 ({"success": True, "obj": None}, MagicMock()),
                 ({"success": True, "obj": sample}, MagicMock()),
@@ -127,10 +128,17 @@ class ExitSyncTests(TestCase):
                 prompt_2fa=lambda: "123456",
             )
             self.assertEqual(len(items), 1)
-            self.assertEqual(req.call_args_list[1].args[4]["twoFactorCode"], "123456")
+            self.assertEqual(req.call_args_list[2].args[4]["twoFactorCode"], "123456")
 
         with (
-            patch.object(exit_sync, "_remote_session_request", return_value=({"success": True, "obj": True}, MagicMock())),
+            patch.object(
+                exit_sync,
+                "_remote_session_request",
+                side_effect=[
+                    ({"success": True, "obj": "csrf-before"}, MagicMock()),
+                    ({"success": True, "obj": True}, MagicMock()),
+                ],
+            ),
             self.assertRaisesRegex(ValueError, "2FA code"),
         ):
             exit_sync.fetch_exit_inbounds_with_login(
@@ -695,7 +703,7 @@ class ExitSyncTests(TestCase):
             reconfigure.apply_config(self.root, deepcopy(desired_one), desired_none, {}, interactive=False, allow_remove_pinned=True)
         self.assertEqual([i["tag"] for i in live_inbounds], ["in-8444-tcp", "in-8446-xhttp"])
 
-    def test_cli_exit_remove_positional_and_name_conflict(self) -> None:
+    def test_cli_exit_add_optional_url_and_remove_flag_only(self) -> None:
         install_dir = self.root / "transit"
         install_dir.mkdir()
         en1_path = install_dir / "outbounds" / "transit-en1.json"
@@ -712,19 +720,36 @@ class ExitSyncTests(TestCase):
             "role": "transit", "install_dir": str(install_dir), "domain": "ru1.example.org", "email": "ops@example.org",
             "transit": {"outbound_files": [str(en1_path)]},
         })
+        # exit remove rejects positional args (flag-only --name).
         with (
             patch("setup3ui.deploy.managed.operation_lock", nullcontext),
             patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
             patch.object(cli, "read_config", return_value=one_cfg),
-            patch("setup3ui.deploy.reconfigure.apply_config") as apply_mock,
+            self.assertRaises(SystemExit) as bad,
         ):
-            cli.main(["exit", "remove", "en1", "--yes", "--install-dir", str(install_dir), "--non-interactive"])
-        self.assertTrue(apply_mock.call_args.kwargs["allow_remove_pinned"])
+            cli.main(["exit", "remove", "en1", "--yes", "--install-dir", str(install_dir)])
+        self.assertEqual(bad.exception.code, 2)
 
+        # exit add prompts for --url in interactive terminal, and fails in --non-interactive.
         with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
             patch("setup3ui.deploy.managed.operation_lock", nullcontext),
             patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
             patch.object(cli, "read_config", return_value=one_cfg),
             self.assertRaises(SystemExit),
         ):
-            cli.main(["exit", "remove", "en1", "--name", "en2", "--yes", "--install-dir", str(install_dir)])
+            cli.main(["exit", "add", "--install-dir", str(install_dir), "--non-interactive"])
+
+        sample = self._sample_inbounds(with_warp=False)
+        with (
+            patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
+            patch("setup3ui.deploy.managed.operation_lock", nullcontext),
+            patch("setup3ui.deploy.managed.managed_directory", return_value=install_dir),
+            patch.object(cli, "read_config", return_value=one_cfg),
+            patch.object(exit_sync, "validate_exit_url", side_effect=lambda u, **_kw: u),
+            patch.object(exit_sync, "fetch_exit_outbounds_interactive", return_value=exit_sync.extract_exit_outbounds(sample, fallback_host="en2.example.org")),
+            patch("setup3ui.deploy.reconfigure.apply_config") as apply_mock,
+            patch("builtins.input", return_value="https://master.en2.example.org:443/p/"),
+        ):
+            cli.main(["exit", "add", "--install-dir", str(install_dir)])
+        self.assertFalse(apply_mock.call_args.args[2]["transit"]["allow_pending_exits"])

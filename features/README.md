@@ -23,6 +23,8 @@ features/
 │   └── README.md
 └── transit-reality-target/
     └── README.md
+└── unified-cli-interface/
+    └── README.md
 ```
 
 ## Список идей
@@ -36,6 +38,7 @@ features/
 - `F-007` · [Подключение exit-ноды на transit одной CLI-командой по URL панели](transit-cli-add-exit/README.md) · Готово
 - `F-008` · [Автоматическая настройка subscription_hosts на центральной панели через API node-sync](panel-auto-subscription-hosts/README.md) · Готово
 - `F-009` · [Авторизация локальных команд через эфемерный admin-токен 3x-ui](local-admin-token-auth/README.md) · Готово
+- `F-010` · [Единый CLI-интерфейс и аутентификация для `exit`, `node` и `client`](unified-cli-interface/README.md) · Готово
 
 ## Как добавить идею
 

@@ -4,6 +4,7 @@ import getpass
 import http.client
 import json
 import re
+import secrets
 import socket
 import ssl
 from collections.abc import Callable, Mapping, Sequence
@@ -15,7 +16,7 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 from setup3ui.host.files import atomic_write
-from setup3ui.panel.nodes import _remote_call
+from setup3ui.panel.nodes import NODE_NAME, _remote_call, validate_node_name
 from setup3ui.panel.pinned import (
     PINNED_LOCAL_TARGET_BASE_PORT,
     PINNED_TCP_BASE_PORT,
@@ -89,27 +90,70 @@ def _remote_session_request(
     path: str,
     cookies: SimpleCookie,
     body: dict[str, Any] | None = None,
+    *,
+    csrf_token: str | None = None,
+    as_json: bool = False,
 ) -> tuple[dict[str, Any], SimpleCookie]:
     headers = {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
     if cookies:
         headers["Cookie"] = "; ".join(cookie.OutputString(attrs=[]) for cookie in cookies.values())
-    data = urlencode(body).encode() if body is not None else None
-    if body is not None:
+    if csrf_token:
+        headers["X-CSRF-Token"] = csrf_token
+    if body is None:
+        data = None
+    elif as_json:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    else:
+        data = urlencode(body).encode()
         headers["Content-Type"] = "application/x-www-form-urlencoded"
     connection.request(method, path, data, headers)
     with connection.getresponse() as response:
         if response.status != 200:
-            raise ValueError(f"Remote exit panel returned HTTP {response.status} for {path}.")
+            raise ValueError(f"Remote panel returned HTTP {response.status} for {path}.")
         raw = response.read(32 * 1024 * 1024 + 1)
         if len(raw) > 32 * 1024 * 1024:
-            raise ValueError(f"Remote exit panel returned an oversized response for {path}.")
+            raise ValueError(f"Remote panel returned an oversized response for {path}.")
         for key, value in response.getheaders():
             if key.lower() == "set-cookie":
                 cookies.load(value)
     envelope = json.loads(raw)
     if not isinstance(envelope, dict) or envelope.get("success") is not True:
-        raise ValueError(str(envelope.get("msg") or f"Remote exit panel rejected {path}."))
+        raise ValueError(str(envelope.get("msg") or f"Remote panel rejected {path}."))
     return envelope, cookies
+
+
+def _remote_login_session(
+    connection: http.client.HTTPSConnection,
+    base_path: str,
+    username: str,
+    password: str,
+    *,
+    two_factor_code: str = "",
+    prompt_2fa: Callable[[], str] | None = None,
+) -> SimpleCookie:
+    cookies = SimpleCookie()
+    csrf_resp, cookies = _remote_session_request(connection, "GET", f"{base_path}csrf-token", cookies)
+    csrf = csrf_resp.get("obj") if isinstance(csrf_resp.get("obj"), str) else None
+    two_factor, cookies = _remote_session_request(
+        connection, "POST", f"{base_path}getTwoFactorEnable", cookies, {}, csrf_token=csrf,
+    )
+    code = two_factor_code.strip()
+    if two_factor.get("obj") is True and not code:
+        if prompt_2fa is None:
+            raise ValueError(
+                "Remote panel requires a 2FA code; run in a terminal without --non-interactive."
+            )
+        code = prompt_2fa().strip()
+        if not code:
+            raise ValueError("Remote panel requires a 2FA code.")
+    login_body = {"username": username, "password": password}
+    if code:
+        login_body["twoFactorCode"] = code
+    _, cookies = _remote_session_request(
+        connection, "POST", f"{base_path}login", cookies, login_body, csrf_token=csrf,
+    )
+    return cookies
 
 
 def fetch_exit_inbounds_with_login(
@@ -129,24 +173,11 @@ def fetch_exit_inbounds_with_login(
         timeout=10,
         context=ssl.create_default_context(),
     )
-    cookies = SimpleCookie()
     try:
-        two_factor, cookies = _remote_session_request(
-            connection, "POST", f"{base_path}getTwoFactorEnable", cookies, {},
+        cookies = _remote_login_session(
+            connection, base_path, username, password,
+            two_factor_code=two_factor_code, prompt_2fa=prompt_2fa,
         )
-        code = two_factor_code.strip()
-        if two_factor.get("obj") is True and not code:
-            if prompt_2fa is None:
-                raise ValueError(
-                    "Remote exit panel requires a 2FA code; run in a terminal without --non-interactive."
-                )
-            code = prompt_2fa().strip()
-            if not code:
-                raise ValueError("Remote exit panel requires a 2FA code.")
-        login_body = {"username": username, "password": password}
-        if code:
-            login_body["twoFactorCode"] = code
-        _, cookies = _remote_session_request(connection, "POST", f"{base_path}login", cookies, login_body)
         inbounds_resp, _ = _remote_session_request(
             connection, "GET", f"{base_path}panel/api/inbounds/list", cookies,
         )
@@ -506,3 +537,114 @@ def fetch_exit_outbounds_interactive(
         url, username, password, prompt_2fa=lambda: getpass.getpass("Exit panel 2FA code: "),
     )
     return extract_exit_outbounds(inbounds, fallback_host=fallback_host)
+
+
+def derive_node_name_from_url(url: str) -> str:
+    """Derive a default node name from a remote panel URL hostname."""
+    host = (urlsplit(url).hostname or "").strip(".")
+    for prefix in ("master.", "panel.", "node.", "gateway."):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix):]
+            break
+    candidate = host.split(".", 1)[0]
+    if candidate and NODE_NAME.fullmatch(candidate):
+        return candidate
+    raise ValueError("Could not derive a node name from URL; specify --name.")
+
+
+def mint_remote_node_token_with_login(
+    url: str,
+    username: str,
+    password: str,
+    *,
+    two_factor_code: str = "",
+    prompt_2fa: Callable[[], str] | None = None,
+) -> str:
+    """Authenticate to a remote 3x-ui panel via login/2FA and create a node-sync API token."""
+    parsed = urlsplit(url)
+    base_path = parsed.path if parsed.path.endswith("/") else f"{parsed.path}/"
+    connection = http.client.HTTPSConnection(
+        parsed.hostname,
+        parsed.port,
+        timeout=10,
+        context=ssl.create_default_context(),
+    )
+    try:
+        cookies = _remote_login_session(
+            connection, base_path, username, password,
+            two_factor_code=two_factor_code, prompt_2fa=prompt_2fa,
+        )
+        csrf_resp, cookies = _remote_session_request(connection, "GET", f"{base_path}csrf-token", cookies)
+        csrf = csrf_resp.get("obj") if isinstance(csrf_resp.get("obj"), str) else None
+        created, _ = _remote_session_request(
+            connection,
+            "POST",
+            f"{base_path}panel/api/setting/apiTokens/create",
+            cookies,
+            {"name": f"panel-sync-{secrets.token_hex(4)}", "scope": "node-sync"},
+            csrf_token=csrf,
+            as_json=True,
+        )
+    except (OSError, http.client.HTTPException, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"Could not connect to remote node panel {url}: {exc}") from exc
+    finally:
+        connection.close()
+    obj = created.get("obj")
+    token = obj.get("token") if isinstance(obj, Mapping) else None
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError(f"Remote node panel {url} did not return a created node-sync token.")
+    return token.strip()
+
+
+def resolve_remote_node_token(
+    url: str,
+    *,
+    token_file: Path | None = None,
+    auth_file: Path | None = None,
+    interactive: bool,
+    read_token_fn: Callable[[Path], str],
+    read_yaml_fn: Callable[[Path], object],
+) -> tuple[str, bool]:
+    """Resolve a remote node-sync token from --token-file, --auth-file, or interactive prompts."""
+    if token_file and auth_file:
+        raise ValueError("Pass either --token-file or --auth-file, not both.")
+    if token_file:
+        return read_token_fn(token_file), True
+    if auth_file:
+        raw_auth = read_yaml_fn(auth_file)
+        if not isinstance(raw_auth, Mapping):
+            raise ValueError("Node authentication YAML must be a mapping.")
+        username = raw_auth.get("admin_username")
+        password = raw_auth.get("admin_password")
+        if not isinstance(username, str) or not username or not isinstance(password, str) or not password:
+            raise ValueError("Node authentication YAML must include admin_username and admin_password.")
+        code = str(raw_auth.get("two_factor_code") or "")
+        prompt_2fa = (lambda: getpass.getpass("Remote panel 2FA code: ")) if interactive else None
+        token = mint_remote_node_token_with_login(
+            url, username, password, two_factor_code=code, prompt_2fa=prompt_2fa,
+        )
+        return token, False
+    if not interactive:
+        raise ValueError("Pass --token-file or --auth-file when running non-interactively.")
+    entered = getpass.getpass("Node API token (leave empty to use panel login): ").strip()
+    if entered:
+        return entered, False
+    username = input("Remote panel username: ").strip()
+    password = getpass.getpass("Remote panel password: ")
+    if not username or not password:
+        raise ValueError("Remote panel username and password are required.")
+    token = mint_remote_node_token_with_login(
+        url, username, password, prompt_2fa=lambda: getpass.getpass("Remote panel 2FA code: "),
+    )
+    return token, False
+
+
+def save_node_token_file(directory: Path, name: str, token: str) -> Path:
+    """Persist a node-sync bearer token under <install_dir>/tokens/<name>.token with 0600 mode."""
+    safe_name = validate_node_name(name, "node")
+    tokens_dir = directory / "tokens"
+    tokens_dir.mkdir(mode=0o700, exist_ok=True)
+    tokens_dir.chmod(0o700)
+    target = tokens_dir / f"{safe_name}.token"
+    atomic_write(target, f"{token.strip()}\n".encode("utf-8"), 0o600)
+    return target

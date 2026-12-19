@@ -1243,7 +1243,7 @@ class RuntimeRoleTests(TestCase):
             patch.object(reconfigure, "tcp_listeners", return_value=[]),
         ):
             cli.main([
-                "exit", "remove", added_slug, "--yes",
+                "exit", "remove", "--name", added_slug, "--yes",
                 "--install-dir", str(transit_dir),
                 "--non-interactive",
             ])
@@ -1565,3 +1565,104 @@ class RuntimeRoleTests(TestCase):
             patch.object(managed_mod, "managed_directory", return_value=central_dir),
         ):
             cli.main(["node", "sync", "--name", "EN2", "--install-dir", str(central_dir), "--non-interactive"])
+
+    def test_node_add_with_auth_file_mints_token_and_node_list(self) -> None:
+        from setup3ui.deploy import managed as managed_mod
+
+        network = f"node-auth-{uuid4().hex[:8]}"
+        docker("network", "create", network, capture=True)
+        self.addCleanup(docker, "network", "rm", network, capture=True)
+        self.enterContext(patch.object(install, "check_external_target_loop"))
+        self.enterContext(patch.object(reconfigure, "check_external_target_loop"))
+
+        exit_dir = self.root / "exit"
+        central_dir = self.root / "central"
+        exit_host = "exit.example.org"
+
+        self.directory = exit_dir
+        self.certs = exit_dir / "certs" / "live" / exit_host
+        try:
+            exit_cfg = self.install_role(
+                "exit",
+                reality=True,
+                reality_port=8444,
+                reality_sni=["www.example.org"],
+                reality_target="www.example.org:443",
+                direct_xhttp=True,
+                direct_xhttp_enabled=True,
+                direct_xhttp_port=8443,
+                panel_domain=exit_host,
+                direct_xhttp_address=exit_host,
+                xui_settings_file=self.xui_file(subEnable=False),
+            )
+            lifecycle._panel_health(self.directory, exit_cfg)
+            exit_path = self.database()["webBasePath"]
+        finally:
+            self.clean_installation()
+
+        exit_cname = f"{network}-exit"
+        docker(
+            "run", "-d", "--name", exit_cname, "--network", network, "--network-alias", exit_host,
+            "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
+            "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
+            "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
+            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+        )
+        self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
+        exit_ip = docker(
+            "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            exit_cname, capture=True,
+        ).stdout.strip()
+
+        self.directory = central_dir
+        self.certs = central_dir / "certs" / "live" / PANEL
+        render_compose = install.render_compose
+
+        def include_fixture_dns(config):
+            definition = yaml.safe_load(render_compose(config))
+            panel = definition["services"]["panel"]
+            panel["extra_hosts"] = [f"{exit_host}:{exit_ip}"]
+            panel["volumes"].append(f"{self.chain}:/fixture-ca.pem:ro")
+            panel["environment"]["SSL_CERT_FILE"] = "/fixture-ca.pem"
+            return yaml.safe_dump(definition, sort_keys=False)
+
+        with patch.object(install, "render_compose", include_fixture_dns):
+            self.install_role("panel")
+
+        resolve = socket.getaddrinfo
+        self.enterContext(
+            patch.object(socket, "getaddrinfo", side_effect=lambda h, *a, **kw: resolve(exit_ip if h == exit_host else h, *a, **kw)),
+        )
+
+        auth_file = self.root / "exit-auth.yml"
+        auth_file.write_text(yaml.safe_dump(AUTH), encoding="utf-8")
+        # Run `node add` with --url + --auth-file ONLY (no --name, no --token-file, no --inbound).
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+        ):
+            cli.main([
+                "node", "add",
+                "--url", f"https://{exit_host}:{exit_cfg['panel_port']}{exit_path}",
+                "--auth-file", str(auth_file),
+                "--allow-private-address",
+                "--install-dir", str(central_dir),
+                "--non-interactive",
+            ])
+
+        saved_cfg = self.saved_config()
+        self.assertEqual(len(saved_cfg["panel_nodes"]), 1)
+        self.assertEqual(saved_cfg["panel_nodes"][0]["name"], "exit")
+        self.assertEqual(saved_cfg["panel_nodes"][0]["inbounds"], ["all"])
+        minted_token_path = Path(saved_cfg["panel_nodes"][0]["token_file"])
+        self.assertEqual(minted_token_path, central_dir / "tokens" / "exit.token")
+        self.assertEqual(minted_token_path.stat().st_mode & 0o777, 0o600)
+
+        list_out = StringIO()
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+            redirect_stdout(list_out),
+        ):
+            cli.main(["node", "list", "--json", "--install-dir", str(central_dir)])
+        self.assertEqual(json.loads(list_out.getvalue())[0]["name"], "exit")
