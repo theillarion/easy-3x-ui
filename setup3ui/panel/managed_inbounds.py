@@ -257,6 +257,31 @@ def panel_host_changes(
             )
             if change:
                 changes.append(change)
+        for item in inbounds:
+            if (item.get("nodeId") or None) != node_id or item.get("protocol") != "vless" or type(item.get("id")) is not int:
+                continue
+            stream = _decode_stream(item.get("streamSettings"))
+            if stream.get("network") != "xhttp" or stream.get("security") != "none":
+                continue
+            proxies = stream.get("externalProxy")
+            if not isinstance(proxies, Sequence) or isinstance(proxies, (str, bytes)) or not proxies:
+                continue
+            proxy = proxies[0]
+            if not isinstance(proxy, Mapping):
+                continue
+            dest = proxy.get("dest")
+            proxy_remark = proxy.get("remark")
+            proxy_port = proxy.get("port", 443)
+            if (
+                isinstance(dest, str) and dest.strip()
+                and isinstance(proxy_remark, str) and proxy_remark.strip()
+                and type(proxy_port) is int and 1 <= proxy_port <= 65535
+            ):
+                change = prepare_host(
+                    api, item["id"], dest.strip(), proxy_port, xhttp=False, security="tls", remark=proxy_remark.strip(),
+                )
+                if change:
+                    changes.append(change)
     return changes
 
 

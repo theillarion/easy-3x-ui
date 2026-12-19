@@ -319,3 +319,61 @@ class PanelAutoHostsTests(TestCase):
                 ("xhttp", 33745, "eu1.example.org", 33745, None),
             ],
         )
+
+    def test_panel_host_changes_reconciles_adopted_cdn_host_remark(self) -> None:
+        api = MagicMock()
+        api.call.side_effect = lambda ep, *_a, **_kw: {
+            "panel/api/nodes/list": [{"id": 2, "name": "RU1", "transitive": False}],
+            "panel/api/inbounds/list": [
+                {
+                    "id": 10,
+                    "nodeId": 2,
+                    "port": 8444,
+                    "tag": "n2-in-8444-tcp",
+                    "protocol": "vless",
+                    "streamSettings": json.dumps({"network": "tcp", "security": "reality"}),
+                },
+                {
+                    "id": 12,
+                    "nodeId": 2,
+                    "port": 8446,
+                    "tag": "n2-in-8446-xhttp",
+                    "protocol": "vless",
+                    "streamSettings": json.dumps({"network": "xhttp", "security": "reality"}),
+                },
+                {
+                    "id": 35,
+                    "nodeId": 2,
+                    "port": 8080,
+                    "tag": "n2-in-8080-xhttp-cdn-yandex",
+                    "protocol": "vless",
+                    "streamSettings": json.dumps({
+                        "network": "xhttp",
+                        "security": "none",
+                        "externalProxy": [{"dest": "edge-yandex.ru1.example.org", "port": 443, "forceTls": "tls", "remark": "ru1"}],
+                    }),
+                },
+            ],
+            "panel/api/hosts/byInbound/10": [
+                {"groupId": "g-tcp", "inboundIds": [10], "hosts": ["ru1.example.org"], "port": 443, "remark": "ru1", "isDisabled": False},
+            ],
+            "panel/api/hosts/byInbound/12": [
+                {"groupId": "g-xhttp", "inboundIds": [12], "hosts": ["ru1.example.org"], "port": 8443, "security": "same", "muxParams": '{"enabled":false}', "remark": "ru1", "isDisabled": False},
+            ],
+            "panel/api/hosts/byInbound/35": [
+                {"groupId": "g-cdn", "inboundIds": [35], "hosts": ["edge-yandex.ru1.example.org"], "port": 443, "security": "tls", "remark": "edge-yandex", "isDisabled": False},
+            ],
+        }[ep]
+        cfg = {
+            "role": "panel",
+            "subscription_hosts": [
+                {"node": "RU1", "address": "ru1.example.org", "tcp_port": 443, "xhttp_port": 8443, "tcp_inbound_port": 8444, "xhttp_inbound_port": 8446},
+            ],
+        }
+        changes = managed_inbounds.panel_host_changes(api, cfg, auto_discover=False)
+        self.assertEqual(len(changes), 1)
+        endpoint, body = changes[0]
+        self.assertEqual(endpoint, "panel/api/hosts/update/g-cdn")
+        self.assertEqual(body["groupId"], "g-cdn")
+        self.assertEqual(body["remark"], "ru1")
+        self.assertEqual(body["hosts"], ["edge-yandex.ru1.example.org"])

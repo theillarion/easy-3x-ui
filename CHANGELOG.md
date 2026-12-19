@@ -18,7 +18,9 @@
 
 ### Исправлено
 
-- В `render_caddy` в блок `servers :443` добавлена директива `max_header_size 64KB`, а в `setup3ui/assets/templates/yandex.json` лимит `scMaxEachPostBytes` снижен с `"32768"` до `"24576"` (~32 КБ в base64url), чтобы заголовки `X-Cache-Data` при XHTTP-выгрузке через Yandex Cloud CDN не упирались в `HTTP 431` Caddy и лимит HTTP/2-заголовков CDN (`I-008`).
+- В `render_caddy` в блок `servers :443` добавлена директива `max_header_size 64KB`, а в `setup3ui/assets/templates/yandex.json` принят сбалансированный профиль XHTTP-выгрузки через Yandex Cloud CDN (вариант C: `scMaxEachPostBytes: "20480"`, `scMinPostsIntervalMs: "40-60"`, `scMaxBufferedPosts: 64`, `xmux.maxConcurrency: "4-8"`, `xmux.hMaxRequestTimes: "200-400"`), чтобы исключить `HTTP 431` Caddy, обрывы по лимиту HTTP/2-заголовков CDN и каскадные `502`/`500` на многопоточной выгрузке (`I-008`, `ADR-0008`).
+- В `tests/integration/test_cdn_runtime.py` исправлена проверка большого заголовка `X-Cache-Data` через live Caddy (проверка отправляется на `/` вместо `timeweb`-инбаунда без `serverMaxHeaderBytes: 65536`).
+- В `setup3ui/panel/inbounds.py` (`cdn_host_remark`), `setup3ui/deploy/reconfigure.py` (`_sync_cdn`) и `setup3ui/panel/managed_inbounds.py` (`panel_host_changes`) для CDN `Host remark` используется метка домена узла (`ru1`, `ru2`) вместо префикса edge-домена (`edge-yandex`, `edge-selectel`) (`I-009`).
 
 ## [0.9.0] - 2026-12-19
 

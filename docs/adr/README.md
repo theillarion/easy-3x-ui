@@ -11,7 +11,8 @@ docs/adr/
 ├── 0004-cdn-xhttp-omit-default-placements.md
 ├── 0005-exclude-direct-and-failback-from-subscriptions.md
 ├── 0006-pinned-transit-host-remark-format.md
-└── 0007-exit-service-client-node-scoped-defaults.md
+├── 0007-exit-service-client-node-scoped-defaults.md
+└── 0008-yandex-cdn-xhttp-upload-tuning.md
 ```
 
 ## Список решений
@@ -23,6 +24,7 @@ docs/adr/
 - `ADR-0005` · [Исключение `DIRECT` и `FAILBACK` из подписок через `excludeFromSub`](0005-exclude-direct-and-failback-from-subscriptions.md) · Принято
 - `ADR-0006` · [Автоматический формат Host remark `<transit>→<exit-slug>` для выделенных транзитных маршрутов](0006-pinned-transit-host-remark-format.md) · Принято
 - `ADR-0007` · [Уникальные имена служебных клиентов на роли `exit` по имени узла](0007-exit-service-client-node-scoped-defaults.md) · Принято
+- `ADR-0008` · [Тюнинг параметров XHTTP-выгрузки через Yandex Cloud CDN (вариант C)](0008-yandex-cdn-xhttp-upload-tuning.md) · Принято (`I-008`)
 
 ## Как добавить решение
 

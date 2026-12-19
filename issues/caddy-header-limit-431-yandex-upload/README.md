@@ -27,12 +27,18 @@
 
 - Добавить `\t\tmax_header_size 64KB` внутрь `servers :443` в `render_caddy` (`setup3ui/deploy/caddy.py`), чтобы соответствовать `serverMaxHeaderBytes: 65536` в `yandex.json`.
 - Снизить `scMaxEachPostBytes` в `setup3ui/assets/templates/yandex.json` с `"32768"` до `"24576"` (24 КБ сырых данных → `32768` байт в base64url, с запасом >10 КБ ниже лимита HTTP/2 заголовков Yandex Cloud CDN).
+- После добавления `max_header_size 64KB` и первого снижения `scMaxEachPostBytes` до `"24576"` единичные потоки начали проходить, но при многопоточной выгрузке (8–24 потока в Ookla Speedtest) через Yandex Cloud CDN при старых `scMinPostsIntervalMs: "10"` и `xmux.maxConcurrency: "16-32"` продолжались массовые сбросы (`0/12 OK`, `502 Bad Gateway` и `500 Internal Server Error`), а в CI интеграционный тест `test_cdn_runtime.py` получил `431` при отправке `24 КБ` заголовка в маршрут `timeweb` (без `serverMaxHeaderBytes: 65536`).
+- Итоги полного 48-прогонного сравнения конфигураций и выбор **варианта C** зафиксированы в [ADR-0008](../../docs/adr/0008-yandex-cdn-xhttp-upload-tuning.md):
+  - `scMaxEachPostBytes: "20480"` (`27308` байт в base64url + служебные заголовки `< 32 КБ`);
+  - `scMinPostsIntervalMs: "40-60"`;
+  - `scMaxBufferedPosts: 64`;
+  - `xmux.maxConcurrency: "4-8"`, `xmux.hMaxRequestTimes: "200-400"`.
 
 ## Проверки
 
-- Unit-тест `tests/test_caddy.py`: проверка наличия `max_header_size 64KB` в `servers :443`.
-- Интеграционный тест `tests/integration/test_cdn_runtime.py`: проверка HTTPS-запроса на CDN XHTTP-маршрут с заголовком `X-Cache-Data` размером `24576` байт (Caddy не возвращает `431`).
-- Живая проверка `caddy validate`, `caddy reload` и HTTP-запросов с `X-Cache-Data` > 22 КБ через origin и Yandex CDN.
+- Unit-тесты `tests/test_caddy.py` и `tests/test_inbound_templates.py`: проверка `max_header_size 64KB` в `servers :443` и всех параметров варианта C в `yandex.json`.
+- Интеграционный тест `tests/integration/test_cdn_runtime.py`: проверка HTTPS-запроса на decoy-корень `/` с заголовком `X-Cache-Data` размером `27308` байт (`HTTP 200`, Caddy не возвращает `431`).
+- Живая проверка `caddy validate`, `caddy reload`, `node sync` и 8-поточной + 1-поточной выгрузки через Yandex CDN на обоих транзитных узлах.
 
 ## Открытые вопросы
 

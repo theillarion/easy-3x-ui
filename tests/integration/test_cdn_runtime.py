@@ -372,15 +372,15 @@ class CdnRuntimeIntegrationTests(TestCase):
         self.assertEqual(cdn_headers.get("cdn-cache-control"), "no-store")
         self.assertEqual(cdn_headers.get("x-accel-buffering"), "no")
 
-        large_header_status, _ = _https_get_local(
+        large_header_status, large_header_headers = _https_get_local(
             origin_host,
             443,
-            "/media/hls/tw01/index.m3u8/00000000-0000-0000-0000-000000000001/0",
+            "/",
             cafile=pebble_ca,
-            extra_headers={"X-Cache-Data": "A" * 24576},
+            extra_headers={"X-Cache-Data": "A" * 27308},
         )
-        self.assertNotEqual(large_header_status, 431)
-        self.assertIn(large_header_status, {400, 404})
+        self.assertEqual(large_header_status, 200)
+        self.assertNotIn("cdn-cache-control", large_header_headers)
 
         site_status, site_headers = _https_get_local(origin_host, 443, "/", cafile=pebble_ca)
         self.assertEqual(site_status, 200)
@@ -432,7 +432,7 @@ class CdnRuntimeIntegrationTests(TestCase):
                 self.assertEqual(hosts[0]["hosts"], [f"{expected_edge}:443"])
                 self.assertEqual(hosts[0]["port"], 443)
                 self.assertEqual(hosts[0]["security"], "tls")
-                self.assertEqual(hosts[0]["remark"], expected_edge.split(".", 1)[0])
+                self.assertEqual(hosts[0]["remark"], "ru1")
 
         # 6. Remove both CDNs cleanly via CLI and confirm final state.
         with (

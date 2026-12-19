@@ -41,6 +41,15 @@ def pinned_host_remark(address: str, slug: str) -> str:
     return f"{host_remark(address)}→{slug}"
 
 
+def cdn_host_remark(backend: Mapping[str, Any], config: Mapping[str, Any]) -> str:
+    """Use the node's hostname label so CDN endpoints distinguish nodes like ru1/ru2."""
+    for key in ("domain", "reality_address", "direct_xhttp_address"):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            return host_remark(value.strip())
+    return host_remark(backend["edge"])
+
+
 def inbound_remark(
     config: Mapping[str, Any], value: str, flags: dict[str, str], *, flag_host: str | None = None,
 ) -> str:
@@ -292,7 +301,7 @@ def build_cdn_inbound(backend: Mapping[str, Any], config: Mapping[str, Any]) -> 
         inbound["remark"] = backend["remark"]
     elif config.get("role") == "transit" and backend["provider"] not in (config.get("inbound_templates") or {}):
         inbound["remark"] = default_cdn_remark(backend["provider"], role="transit")
-    proxy["remark"] = host_remark(backend["edge"])
+    proxy["remark"] = cdn_host_remark(backend, config)
     _apply_role_sniffing(inbound, config)
     return inbound
 

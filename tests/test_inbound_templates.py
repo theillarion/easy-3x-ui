@@ -141,7 +141,7 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(stream["xhttpSettings"]["path"], "/media/test")
         self.assertEqual(stream["xhttpSettings"]["serverMaxHeaderBytes"], 32768)
         self.assertEqual(stream["externalProxy"][0]["dest"], "edge.example.org")
-        self.assertEqual(stream["externalProxy"][0]["remark"], "edge")
+        self.assertEqual(stream["externalProxy"][0]["remark"], "example")
         self.keys.assert_not_called()
 
         data["tag"] = ""
@@ -168,6 +168,14 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(
             inbound["streamSettings"]["xhttpSettings"]["path"], "/media/new"
         )
+        _sync_cdn(inbound, backend | {"path": "/media/new2"}, {"domain": "ru2.example.org"})
+        self.assertEqual(inbound["streamSettings"]["externalProxy"][0]["remark"], "ru2")
+
+    def test_cdn_host_remark_prefers_node_domain_and_falls_back_to_edge(self) -> None:
+        backend = {"provider": "yandex", "edge": "edge-yandex.ru1.example.org", "path": "/media/hls/a/index.m3u8", "port": 8080}
+        self.assertEqual(inbounds.cdn_host_remark(backend, {"domain": "ru1.example.org"}), "ru1")
+        self.assertEqual(inbounds.cdn_host_remark(backend, {"reality_address": "ru2.example.org"}), "ru2")
+        self.assertEqual(inbounds.cdn_host_remark(backend, {}), "edge-yandex")
 
     def test_exit_role_sets_route_only_false_while_transit_keeps_true(self) -> None:
         exit_cfg = validate_config(self.config | {"role": "exit"})
@@ -269,7 +277,14 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(tw_xhttp["xPaddingHeader"], "X-Request-ID")
 
         yandex = json.loads((ASSETS / "templates" / "yandex.json").read_text(encoding="utf-8"))
-        self.assertEqual(yandex["streamSettings"]["xhttpSettings"]["scMaxEachPostBytes"], "24576")
+        yx_xhttp = yandex["streamSettings"]["xhttpSettings"]
+        self.assertEqual(yx_xhttp["scMaxEachPostBytes"], "20480")
+        self.assertEqual(yx_xhttp["scMinPostsIntervalMs"], "40-60")
+        self.assertEqual(yx_xhttp["scMaxBufferedPosts"], 64)
+        self.assertEqual(yx_xhttp["uplinkChunkSize"], 16384)
+        self.assertEqual(yx_xhttp["serverMaxHeaderBytes"], 65536)
+        self.assertEqual(yx_xhttp["xmux"]["maxConcurrency"], "4-8")
+        self.assertEqual(yx_xhttp["xmux"]["hMaxRequestTimes"], "200-400")
 
     def test_cdn_default_remarks_for_transit_non_transit_and_overrides(self) -> None:
         self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")

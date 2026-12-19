@@ -34,8 +34,9 @@ from setup3ui.panel.clients import (
 )
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _pinned_inbounds, _warp_reality, add_inbound, build_cdn_inbound, default_reality_tag, default_warp_tag,
-    disabled_configured_inbound_tags, host_remark, inbound_remark, pinned_host_remark, prepare_host, write_host,
+    _pinned_inbounds, _warp_reality, add_inbound, build_cdn_inbound, cdn_host_remark, default_reality_tag,
+    default_warp_tag, disabled_configured_inbound_tags, host_remark, inbound_remark, pinned_host_remark,
+    prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
 from setup3ui.panel.nodes import apply_nodes, prepare_nodes
@@ -134,7 +135,7 @@ def _ensure_exit_sniffing(inbound: dict[str, Any]) -> None:
     inbound["sniffing"] = sniffing
 
 
-def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
+def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any], config: Mapping[str, Any] | None = None) -> None:
     stream = inbound["streamSettings"]
     if stream.get("network") != "xhttp" or stream.get("security") != "none":
         raise ValueError(f"{inbound['tag']} is not an XHTTP CDN inbound.")
@@ -145,7 +146,7 @@ def _sync_cdn(inbound: dict[str, Any], backend: Mapping[str, Any]) -> None:
     proxies[0]["dest"] = backend["edge"]
     if backend.get("remark"):
         inbound["remark"] = backend["remark"]
-    proxies[0]["remark"] = host_remark(backend["edge"])
+    proxies[0]["remark"] = cdn_host_remark(backend, config or {})
 
 
 def _reload_caddy(directory: Path) -> None:
@@ -502,15 +503,28 @@ def apply_config(
             previous = listener(inbounds, port, "xhttp", "none")
             inbound = deepcopy(previous)
             template = build_cdn_inbound(backend, desired)
-            if any(previous_cdns[port].get(key) != backend.get(key) for key in ("path", "edge", "remark")):
-                _sync_cdn(inbound, backend)
+            expected_host_remark = cdn_host_remark(backend, desired)
+            current_proxies = inbound["streamSettings"].get("externalProxy")
+            current_host_remark = (
+                current_proxies[0].get("remark")
+                if isinstance(current_proxies, list) and current_proxies and isinstance(current_proxies[0], Mapping)
+                else None
+            )
+            if (
+                any(previous_cdns[port].get(key) != backend.get(key) for key in ("path", "edge", "remark"))
+                or current_host_remark != expected_host_remark
+            ):
+                _sync_cdn(inbound, backend, desired)
             if role == "exit":
                 _ensure_exit_sniffing(inbound)
             inbound["remark"] = inbound_remark(desired, backend.get("remark", inbound["remark"]), flags)
             plan_inbound(inbound, previous, template["tag"])
             if previous_cdns[port]["edge"] == backend["edge"]:
                 proxy = template["streamSettings"]["externalProxy"][0]
-                host = prepare_host(api, inbound["id"], backend["edge"], proxy["port"], xhttp=False, security="tls")
+                host = prepare_host(
+                    api, inbound["id"], backend["edge"], proxy["port"], xhttp=False, security="tls",
+                    remark=expected_host_remark,
+                )
                 if host:
                     host_changes.append(host)
         node_updates = prepare_nodes(api, desired.get("panel_nodes", ()))

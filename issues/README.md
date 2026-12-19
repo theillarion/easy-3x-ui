@@ -7,6 +7,8 @@ issues/
 ├── README.md
 ├── caddy-header-limit-431-yandex-upload/
 │   └── README.md
+├── cdn-host-remark-uses-edge-prefix/
+│   └── README.md
 ├── config-flag-disables-interactive/
 │   └── README.md
 ├── exit-remove-deleted-inbound-scope/
@@ -33,6 +35,7 @@ issues/
 - `I-006` · [Несогласованный регистр имён узлов в `node add` и проверках `panel_nodes`](node-name-case-inconsistency/README.md) · Открыто
 - `I-007` · [Конфликт ролевых правил скрыт за `[redacted]` и срабатывает до переименования `aliases`](role-drift-redacted-before-aliases/README.md) · Открыто
 - `I-008` · [Caddy возвращает `HTTP 431` на XHTTP-выгрузке через Yandex CDN (заголовок `X-Cache-Data` > 17 КБ)](caddy-header-limit-431-yandex-upload/README.md) · Решено
+- `I-009` · [В Host remark для CDN подставляется префикс edge-домена (`edge-yandex`) вместо метки узла (`ru1` / `ru2`)](cdn-host-remark-uses-edge-prefix/README.md) · Решено
 
 ## Как добавить проблему
 

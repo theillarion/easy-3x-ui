@@ -34,21 +34,21 @@
       "xPaddingPlacement": "query",
       "xPaddingMethod": "tokenish",
       "noSSEHeader": false,
-      "scMaxBufferedPosts": 30,
+      "scMaxBufferedPosts": 64,
       "scStreamUpServerSecs": "20-80",
       "serverMaxHeaderBytes": 65536,
       "enableXmux": true,
       "xmux": {
-        "maxConcurrency": "16-32",
+        "maxConcurrency": "4-8",
         "maxConnections": 0,
         "cMaxReuseTimes": 1000,
-        "hMaxRequestTimes": "600-900",
+        "hMaxRequestTimes": "200-400",
         "hMaxReusableSecs": "100",
         "hKeepAlivePeriod": 20000
       },
       "uplinkDataKey": "X-Cache-Data",
-      "scMaxEachPostBytes": "24576",
-      "scMinPostsIntervalMs": "10",
+      "scMaxEachPostBytes": "20480",
+      "scMinPostsIntervalMs": "40-60",
       "uplinkChunkSize": 16384
     }
   },
