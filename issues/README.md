@@ -9,6 +9,8 @@ issues/
 │   └── README.md
 ├── exit-remove-deleted-inbound-scope/
 │   └── README.md
+├── node-sync-adopted-inbound-tags/
+│   └── README.md
 ├── outbounds-permission-denied/
 │   └── README.md
 └── xhttp-seq-placement-old-client/
@@ -21,6 +23,7 @@ issues/
 - `I-002` · [Нет доступа к `/opt/3x-ui/outbounds` под обычным пользователем (`permission denied`)](outbounds-permission-denied/README.md) · Открыто
 - `I-003` · [Передача `--config` принудительно отключает интерактивный ввод учётных данных](config-flag-disables-interactive/README.md) · Решено
 - `I-004` · [Ошибка `exit remove`: удалённый pinned-инбаунд остаётся в `transit.tags`](exit-remove-deleted-inbound-scope/README.md) · Решено
+- `I-005` · [Ошибка `node sync`: `nodes.py` не принимает переименованные 3x-ui инбаунды `n<nodeId>-in-<port>-tcp`](node-sync-adopted-inbound-tags/README.md) · Решено
 
 ## Как добавить проблему
 

@@ -1422,3 +1422,146 @@ class RuntimeRoleTests(TestCase):
         api = PanelAPI(PANEL, panel_port, self.database()["webBasePath"])
         api.login(gen_user, gen_pass)
         self.assertIsInstance(api.call(transit.INBOUNDS, sensitive=True), list)
+
+    def test_panel_node_sync_handles_adopted_renamed_inbounds_across_multiple_nodes(self) -> None:
+        from setup3ui.deploy import managed as managed_mod
+
+        network = f"multi-node-sync-{uuid4().hex[:8]}"
+        docker("network", "create", network, capture=True)
+        self.addCleanup(docker, "network", "rm", network, capture=True)
+        self.enterContext(patch.object(install, "check_external_target_loop"))
+        self.enterContext(patch.object(reconfigure, "check_external_target_loop"))
+
+        node_specs = [
+            ("EN1", "exit.example.org", self.root / "en1"),
+            ("EN2", "transit.example.org", self.root / "en2"),
+        ]
+        launched: dict[str, tuple[dict, str, str, str]] = {}
+        addresses: dict[str, str] = {}
+
+        for node_name, host, node_dir in node_specs:
+            self.directory = node_dir
+            self.certs = node_dir / "certs" / "live" / host
+            try:
+                cfg = self.install_role(
+                    "exit",
+                    reality=True,
+                    reality_port=8444,
+                    reality_tag="in-8444-tcp",
+                    reality_sni=["www.example.org"],
+                    reality_target="www.example.org:443",
+                    direct_xhttp=True,
+                    direct_xhttp_enabled=True,
+                    direct_xhttp_port=8443,
+                    direct_xhttp_tag="in-8443-xhttp",
+                    panel_domain=host,
+                    reality_address=host,
+                    direct_xhttp_address=host,
+                    xui_settings_file=self.xui_file(subEnable=False),
+                )
+                lifecycle._panel_health(self.directory, cfg)
+                tok_out = StringIO()
+                with redirect_stdout(tok_out):
+                    lifecycle.rotate_token(self.directory, cfg, "setup-3x-ui")
+                tok = tok_out.getvalue().split("Node API token: ", 1)[1].strip()
+                base_path = self.database()["webBasePath"]
+            finally:
+                self.clean_installation()
+
+            cname = f"{network}-{node_name.lower()}"
+            docker(
+                "run", "-d", "--name", cname, "--network", network, "--network-alias", host,
+                "--mount", f"type=bind,source={node_dir / 'db'},target=/etc/x-ui",
+                "--mount", f"type=bind,source={node_dir / 'certs'},target=/certs,readonly",
+                "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{host}/fullchain.pem",
+                "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+            )
+            self.addCleanup(docker, "rm", "-f", cname, capture=True)
+            ip = docker(
+                "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                cname, capture=True,
+            ).stdout.strip()
+            addresses[host] = ip
+            tok_file = self.root / f"{node_name}.token"
+            tok_file.write_text(f"{tok}\n", encoding="utf-8")
+            tok_file.chmod(0o600)
+            launched[node_name] = (cfg, tok, base_path, str(tok_file))
+
+        central_dir = self.root / "central"
+        self.directory = central_dir
+        self.certs = central_dir / "certs" / "live" / PANEL
+        render_compose = install.render_compose
+
+        def include_fixture_dns(config):
+            definition = yaml.safe_load(render_compose(config))
+            panel = definition["services"]["panel"]
+            panel["extra_hosts"] = [f"{host}:{ip}" for host, ip in addresses.items()]
+            panel["volumes"].append(f"{self.chain}:/fixture-ca.pem:ro")
+            panel["environment"]["SSL_CERT_FILE"] = "/fixture-ca.pem"
+            return yaml.safe_dump(definition, sort_keys=False)
+
+        with patch.object(install, "render_compose", include_fixture_dns):
+            central_cfg = self.install_role("panel")
+
+        resolve = socket.getaddrinfo
+        self.enterContext(
+            patch.object(socket, "getaddrinfo", side_effect=lambda h, *a, **kw: resolve(addresses.get(h, h), *a, **kw)),
+        )
+
+        # Register EN1 and EN2 with identical inbound tags/ports -> 3x-ui adopts/renames EN2 tags to n<id>-in-<port>-tcp.
+        for node_name, host, _ in node_specs:
+            cfg, _, base_path, tok_path = launched[node_name]
+            with (
+                patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+                patch.object(managed_mod, "managed_directory", return_value=central_dir),
+            ):
+                cli.main([
+                    "node", "add", "--name", node_name,
+                    "--url", f"https://{host}:{cfg['panel_port']}{base_path}",
+                    "--token-file", tok_path,
+                    "--inbound", "all",
+                    "--allow-private-address",
+                    "--install-dir", str(central_dir),
+                    "--non-interactive",
+                ])
+
+        # Rename EN2's inbound tag and add a pinned-style inbound on EN2, then verify `node sync` reconciles cleanly.
+        en2_cfg, _, en2_path, _ = launched["EN2"]
+        en2_host = "transit.example.org"
+        en2_api = PanelAPI(en2_host, en2_cfg["panel_port"], en2_path)
+        en2_api.connection = HTTPSConnection(en2_host, en2_cfg["panel_port"], timeout=8)
+        en2_api.login(AUTH["admin_username"], AUTH["admin_password"])
+        en2_tcp = next(r for r in en2_api.call(transit.INBOUNDS, sensitive=True) if r["port"] == 8444)
+        en2_tcp_upd = dict(en2_tcp) | {"tag": "in-8444-tcp-en2"}
+        en2_api.call(f"panel/api/inbounds/update/{en2_tcp['id']}", en2_tcp_upd, sensitive=True, write=True)
+        en2_pinned = dict(en2_tcp)
+        for key in ("id", "up", "down"):
+            en2_pinned.pop(key, None)
+        en2_pinned["port"] = 8454
+        en2_pinned["tag"] = "in-8454-tcp-en3"
+        en2_pinned["remark"] = "pinned-en3"
+        en2_api.call("panel/api/inbounds/add", en2_pinned, sensitive=True, write=True)
+
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+        ):
+            cli.main(["node", "sync", "--install-dir", str(central_dir), "--non-interactive"])
+
+        api = reconfigure._login(central_dir, central_cfg, {}, interactive=False)
+        en2_row = next(r for r in api.call(f"{NODES}/list") if not r.get("transitive") and r["name"] == "EN2")
+        deadline = time.monotonic() + 40
+        en2_synced = []
+        while time.monotonic() < deadline:
+            en2_synced = [e for e in api.call(transit.INBOUNDS, sensitive=True) if e.get("nodeId") == en2_row["id"]]
+            if {e["port"] for e in en2_synced} == {8443, 8444, 8454}:
+                break
+            time.sleep(0.5)
+        self.assertEqual({e["port"] for e in en2_synced}, {8443, 8444, 8454})
+
+        # Second node sync must succeed idempotently (including with adopted n<id>- tags already in row.inboundTags).
+        with (
+            patch.object(managed_mod, "operation_lock", lambda: patch.object(os, "geteuid", return_value=0)),
+            patch.object(managed_mod, "managed_directory", return_value=central_dir),
+        ):
+            cli.main(["node", "sync", "--name", "EN2", "--install-dir", str(central_dir), "--non-interactive"])

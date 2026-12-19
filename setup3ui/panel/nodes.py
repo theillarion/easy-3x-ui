@@ -22,6 +22,7 @@ STATUS = "panel/api/server/status"
 INBOUNDS = "panel/api/inbounds/list"
 SYNC_TIMEOUT = 60.0
 NODE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_ADOPTED_TAG_PORT = re.compile(r"^n(\d+)-in-(\d+)-[A-Za-z0-9_.-]+$")
 
 
 def validate_node_name(name: object, label: str) -> str:
@@ -121,8 +122,19 @@ def _guid(data: object) -> str:
     return data["panelGuid"]
 
 
-def _selected_tags(data: object, requested: Sequence[str], name: str, guid: str) -> list[str]:
-    known = set()
+def _adopted_inbound_port(tag: str, node_id: int) -> int | None:
+    match = _ADOPTED_TAG_PORT.fullmatch(tag)
+    if not match or int(match.group(1)) != node_id:
+        return None
+    port = int(match.group(2))
+    return port if 1 <= port <= 65535 else None
+
+
+def _selected_inbounds(
+    data: object, requested: Sequence[str], name: str, guid: str,
+) -> tuple[list[str], dict[str, int]]:
+    known: set[str] = set()
+    ports: dict[str, int] = {}
     for inbound in _rows(data, f"inbounds for {name}"):
         if inbound.get("nodeId") or inbound.get("originNodeGuid") not in (None, "", guid):
             continue
@@ -130,12 +142,21 @@ def _selected_tags(data: object, requested: Sequence[str], name: str, guid: str)
         if not isinstance(tag, str) or not tag or tag.strip() != tag or tag in known:
             raise ValueError(f"Node {name} returned a missing or duplicate local inbound tag.")
         known.add(tag)
+        port = inbound.get("port")
+        if type(port) is int and 1 <= port <= 65535:
+            ports[tag] = port
     selected = known if requested == ["all"] else set(requested)
     if not selected:
         raise ValueError(f"Node {name} has no own inbounds to synchronize.")
     if missing := selected - known:
         raise ValueError(f"Selected tags must belong to the node's own inbounds. Missing on {name}: {', '.join(sorted(missing))}.")
-    return sorted(selected)
+    ordered = sorted(selected)
+    return ordered, {tag: ports[tag] for tag in ordered if tag in ports}
+
+
+def _selected_tags(data: object, requested: Sequence[str], name: str, guid: str) -> list[str]:
+    tags, _ = _selected_inbounds(data, requested, name, guid)
+    return tags
 
 
 def _node_rows(api: PanelAPI) -> list[dict[str, Any]]:
@@ -153,15 +174,39 @@ class NodeUpdate:
     guid: str
     desired: dict[str, Any] = field(repr=False)
     existing: dict[str, Any] | None
+    selected_ports: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
         return self.desired["name"]
 
+    def _inbound_tags_match(self, row: Mapping[str, Any]) -> bool:
+        desired_set = set(self.desired["inboundTags"])
+        actual_set = set(row.get("inboundTags") or [])
+        if not desired_set.issubset(actual_set):
+            return False
+        extras = actual_set - desired_set
+        if not extras:
+            return True
+        node_id = row.get("id")
+        if type(node_id) is not int or node_id <= 0:
+            return False
+        prefix = f"n{node_id}-"
+        selected_port_set = set(self.selected_ports.values())
+        return all(
+            isinstance(extra, str)
+            and extra.startswith(prefix)
+            and (
+                extra.removeprefix(prefix) in desired_set
+                or _adopted_inbound_port(extra, node_id) in selected_port_set
+            )
+            for extra in extras
+        )
+
     def matches(self, row: Mapping[str, Any]) -> bool:
         return (
             row.get("hasApiToken") is True
-            and sorted(row.get("inboundTags") or []) == self.desired["inboundTags"]
+            and self._inbound_tags_match(row)
             and all(row.get(key) == value for key, value in self.desired.items() if key not in {"apiToken", "inboundTags"})
         )
 
@@ -187,14 +232,27 @@ class NodeUpdate:
             entry for entry in _rows(api.call(INBOUNDS, sensitive=True), "synced inbounds")
             if entry.get("nodeId") == node_id or entry.get("originNodeGuid") == self.guid
         ]
+        by_adopted_port: list[dict[str, Any]] = []
+        prefix = f"n{node_id}-"
         for entry in attached:
             if entry.get("nodeId") != node_id or entry.get("originNodeGuid") not in (None, "", self.guid):
                 return False
             tag = entry.get("tag", "")
-            candidates = tags & {tag, tag.removeprefix(f"n{node_id}-")}
-            if not candidates:
+            candidates = tags & {tag, tag.removeprefix(prefix)}
+            if candidates:
+                tags.remove(tag if tag in candidates else candidates.pop())
+            elif isinstance(tag, str) and tag.startswith(prefix):
+                by_adopted_port.append(entry)
+            else:
                 return False
-            tags.remove(tag if tag in candidates else candidates.pop())
+        for entry in by_adopted_port:
+            port = entry.get("port")
+            if type(port) is not int:
+                return False
+            port_matches = [orig for orig in tags if self.selected_ports.get(orig) == port]
+            if len(port_matches) != 1:
+                return False
+            tags.remove(port_matches[0])
         return not tags
 
     def write(self, api: PanelAPI, *, before_write: Callable[[], None] | None = None) -> None:
@@ -251,11 +309,12 @@ def prepare_nodes(api: PanelAPI, options: Sequence[Mapping[str, Any]]) -> list[N
             raise ValueError(f"Node {name} duplicates the central panel or another requested node GUID.")
         planned_guids.add(guid)
         parsed = urlsplit(url)
+        selected_tags, selected_ports = _selected_inbounds(_remote_call(url, token, INBOUNDS), option["inbounds"], name, guid)
         body = {
             "name": name, "address": parsed.hostname, "port": parsed.port, "scheme": "https",
             "basePath": parsed.path, "apiToken": token, "enable": True, "tlsVerifyMode": "verify",
             "allowPrivateAddress": option["allow_private_address"], "inboundSyncMode": "selected",
-            "inboundTags": _selected_tags(_remote_call(url, token, INBOUNDS), option["inbounds"], name, guid),
+            "inboundTags": selected_tags,
         }
         matches = [
             row for row in existing if row.get("guid") == guid or row.get("name", "").casefold() == name.casefold()
@@ -274,7 +333,7 @@ def prepare_nodes(api: PanelAPI, options: Sequence[Mapping[str, Any]]) -> list[N
             )
         if any(not entry.get("guid") and entry is not row for entry in existing):
             raise ValueError(f"Cannot verify the identity of all existing direct nodes before registering {name}.")
-        updates.append(NodeUpdate(guid, body, row))
+        updates.append(NodeUpdate(guid, body, row, selected_ports))
     return updates
 
 
@@ -339,6 +398,7 @@ def _delete_node_and_inbounds(
 class ClientSnapshot:
     tags: tuple[str, ...]
     client: dict[str, Any] = field(repr=False)
+    ports: tuple[int, ...] = ()
 
 
 def _client_recreate_payload(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -360,21 +420,23 @@ def _client_recreate_payload(row: Mapping[str, Any]) -> dict[str, Any]:
 def _snapshot_client_bindings(
     api: PanelAPI, old_inbounds: Sequence[Mapping[str, Any]], old_node_id: int,
 ) -> dict[str, ClientSnapshot]:
-    id_to_tag = {
-        entry["id"]: _logical_tag(entry["tag"], old_node_id)
+    id_to_entry = {
+        entry["id"]: (_logical_tag(entry["tag"], old_node_id), entry.get("port"))
         for entry in old_inbounds
         if type(entry.get("id")) is int and isinstance(entry.get("tag"), str) and entry["tag"]
     }
-    if not id_to_tag:
+    if not id_to_entry:
         return {}
     bindings: dict[str, ClientSnapshot] = {}
     for row in _rows(api.call(f"{CLIENTS}/list", sensitive=True), "clients"):
         email = row.get("email")
         if not isinstance(email, str) or not email:
             continue
-        tags = sorted({id_to_tag[iid] for iid in (row.get("inboundIds") or ()) if iid in id_to_tag})
+        matched = [id_to_entry[iid] for iid in (row.get("inboundIds") or ()) if iid in id_to_entry]
+        tags = sorted({tag for tag, _ in matched})
+        ports = tuple(sorted({port for _, port in matched if type(port) is int and 1 <= port <= 65535}))
         if tags:
-            bindings[email] = ClientSnapshot(tuple(tags), _client_recreate_payload(row))
+            bindings[email] = ClientSnapshot(tuple(tags), _client_recreate_payload(row), ports)
     return bindings
 
 
@@ -388,11 +450,17 @@ def _reattach_clients(
     before_write: Callable[[], None] | None = None,
 ) -> int:
     inbounds = _rows(api.call(INBOUNDS, sensitive=True), "synced inbounds")
+    node_entries = _node_inbounds(inbounds, new_node_id, new_guid)
     tag_to_id = {
         _logical_tag(entry["tag"], new_node_id): entry["id"]
-        for entry in _node_inbounds(inbounds, new_node_id, new_guid)
+        for entry in node_entries
         if type(entry.get("id")) is int and isinstance(entry.get("tag"), str) and entry["tag"]
     }
+    port_counts: dict[int, list[int]] = {}
+    for entry in node_entries:
+        if type(entry.get("id")) is int and type(entry.get("port")) is int:
+            port_counts.setdefault(entry["port"], []).append(entry["id"])
+    unique_port_to_id = {port: ids[0] for port, ids in port_counts.items() if len(ids) == 1}
     clients = {
         row["email"]: row
         for row in _rows(api.call(f"{CLIENTS}/list", sensitive=True), "clients")
@@ -402,6 +470,11 @@ def _reattach_clients(
     for email, snapshot in sorted(bindings.items()):
         mapped_ids = [tag_to_id[tag] for tag in snapshot.tags if tag in tag_to_id]
         unmapped = [tag for tag in snapshot.tags if tag not in tag_to_id]
+        if not mapped_ids and snapshot.ports:
+            fallback = [unique_port_to_id[port] for port in snapshot.ports if port in unique_port_to_id]
+            if fallback:
+                mapped_ids = fallback
+                unmapped = []
         if unmapped:
             print(f"Client {email}: unmapped inbound tags on node {name} skipped: {', '.join(unmapped)}.")
         if not mapped_ids:
@@ -498,6 +571,7 @@ class NodeReplacement:
     in_place: bool
     client_bindings: dict[str, ClientSnapshot] = field(repr=False)
     reattach_clients: bool
+    selected_ports: Mapping[str, int] = field(default_factory=dict)
 
 
 def prepare_node_replace(
@@ -514,11 +588,12 @@ def prepare_node_replace(
     if new_guid == own_guid:
         raise ValueError(f"Node {name} duplicates the central panel GUID.")
     parsed = urlsplit(url)
+    selected_tags, selected_ports = _selected_inbounds(_remote_call(url, token, INBOUNDS), option["inbounds"], name, new_guid)
     body = {
         "name": name, "address": parsed.hostname, "port": parsed.port, "scheme": "https",
         "basePath": parsed.path, "apiToken": token, "enable": True, "tlsVerifyMode": "verify",
         "allowPrivateAddress": option["allow_private_address"], "inboundSyncMode": "selected",
-        "inboundTags": _selected_tags(_remote_call(url, token, INBOUNDS), option["inbounds"], name, new_guid),
+        "inboundTags": selected_tags,
     }
     for entry in existing:
         if entry.get("id") == row["id"]:
@@ -533,7 +608,7 @@ def prepare_node_replace(
     if not in_place and reattach_clients:
         old_inbounds = _node_inbounds(_rows(api.call(INBOUNDS, sensitive=True), "inbounds"), row["id"], old_guid)
         bindings = _snapshot_client_bindings(api, old_inbounds, row["id"])
-    return NodeReplacement(name, row["id"], old_guid, new_guid, body, row, in_place, bindings, reattach_clients)
+    return NodeReplacement(name, row["id"], old_guid, new_guid, body, row, in_place, bindings, reattach_clients, selected_ports)
 
 
 def apply_node_replace(
@@ -545,14 +620,14 @@ def apply_node_replace(
 ) -> None:
     """Replace or update a direct node, reconcile subscription hosts, and re-attach clients."""
     if replacement.in_place:
-        update = NodeUpdate(replacement.new_guid, replacement.desired, replacement.existing)
+        update = NodeUpdate(replacement.new_guid, replacement.desired, replacement.existing, replacement.selected_ports)
         update.write(api, before_write=before_write)
         update.wait(api)
     else:
         _delete_node_and_inbounds(
             api, replacement.old_node_id, replacement.name, replacement.old_guid, before_write=before_write,
         )
-        update = NodeUpdate(replacement.new_guid, replacement.desired, None)
+        update = NodeUpdate(replacement.new_guid, replacement.desired, None, replacement.selected_ports)
         update.write(api, before_write=before_write)
         update.wait(api)
     if config and (config.get("subscription_hosts") or config.get("panel_nodes")):

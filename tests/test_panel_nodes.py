@@ -364,3 +364,66 @@ class PanelNodeTests(TestCase):
             _reattach_clients(
                 self.api, "RU1", {"recreate-fail": ClientSnapshot(("tcp",), {"email": "recreate-fail", "id": "u"})}, 8, "new-guid",
             )
+
+    def test_adopted_renamed_inbounds_and_port_fallback(self) -> None:
+        from setup3ui.panel.nodes import ClientSnapshot, NodeUpdate, _reattach_clients
+
+        desired = {
+            "name": "RU1", "address": "ru1.example.org", "port": 443, "scheme": "https",
+            "basePath": "/p/", "apiToken": "tok", "enable": True, "tlsVerifyMode": "verify",
+            "allowPrivateAddress": False, "inboundSyncMode": "selected",
+            "inboundTags": ["in-8444-tcp", "in-8452-tcp-en2", "in-8453-xhttp-en2"],
+        }
+        selected_ports = {"in-8444-tcp": 8444, "in-8452-tcp-en2": 8452, "in-8453-xhttp-en2": 8453}
+        row = {
+            "id": 3, "name": "RU1", "guid": "guid-ru1", "status": "online", "hasApiToken": True,
+            "address": "ru1.example.org", "port": 443, "scheme": "https", "basePath": "/p/",
+            "enable": True, "tlsVerifyMode": "verify", "allowPrivateAddress": False, "inboundSyncMode": "selected",
+            "inboundTags": [
+                "in-8444-tcp", "in-8452-tcp-en2", "in-8453-xhttp-en2",
+                "n3-in-8452-tcp", "n3-in-8453-tcp",
+            ],
+        }
+        update = NodeUpdate("guid-ru1", desired, row, selected_ports)
+        self.assertTrue(update.matches(row))
+        # Reject extra tag for a removed port, wrong nodeId prefix, or missing base tag.
+        self.assertFalse(update.matches(row | {"inboundTags": [*row["inboundTags"], "n3-in-8454-tcp"]}))
+        self.assertFalse(update.matches(row | {"inboundTags": [*row["inboundTags"], "n9-in-8452-tcp"]}))
+        self.assertFalse(update.matches(row | {"inboundTags": ["in-8444-tcp", "n3-in-8452-tcp", "n3-in-8453-tcp"]}))
+
+        self.rows = [row]
+        self.central_inbounds = [
+            {"id": 5, "nodeId": 3, "originNodeGuid": "guid-ru1", "tag": "in-8444-tcp", "port": 8444},
+            {"id": 10, "nodeId": 3, "originNodeGuid": "guid-ru1", "tag": "n3-in-8452-tcp", "port": 8452},
+            {"id": 11, "nodeId": 3, "originNodeGuid": "guid-ru1", "tag": "n3-in-8453-tcp", "port": 8453},
+        ]
+        self.assertTrue(update.synced(self.api))
+
+        # Wrong port breaks sync confirmation.
+        self.central_inbounds[1]["port"] = 8499
+        self.assertFalse(update.synced(self.api))
+
+        # _reattach_clients falls back to unique port when adopted tag changed.
+        clients = [{"email": "alice", "uuid": "uuid-alice", "inboundIds": []}]
+        self.central_inbounds = [
+            {"id": 82, "nodeId": 8, "originNodeGuid": "new-guid", "tag": "n8-in-8452-tcp", "port": 8452},
+        ]
+
+        def reattach_call(ep, body=None, **kw):
+            if ep == f"{CLIENTS}/list":
+                return clients
+            if ep == f"{CLIENTS}/alice/attach":
+                clients[0]["inboundIds"] = list(body["inboundIds"])
+                return None
+            return self.call(ep, body, **kw)
+
+        self.api.call.side_effect = reattach_call
+        count = _reattach_clients(
+            self.api,
+            "RU1",
+            {"alice": ClientSnapshot(("n3-in-8452-tcp",), {"email": "alice", "id": "uuid-alice"}, (8452,))},
+            8,
+            "new-guid",
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(clients[0]["inboundIds"], [82])
