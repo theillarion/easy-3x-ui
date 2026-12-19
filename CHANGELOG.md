@@ -16,6 +16,8 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-20
+
 ### Исправлено
 
 - В `render_caddy` в блок `servers :443` добавлена директива `max_header_size 64KB`, а в `setup3ui/assets/templates/yandex.json` принят сбалансированный профиль XHTTP-выгрузки через Yandex Cloud CDN (вариант C: `scMaxEachPostBytes: "20480"`, `scMinPostsIntervalMs: "40-60"`, `scMaxBufferedPosts: 64`, `xmux.maxConcurrency: "4-8"`, `xmux.hMaxRequestTimes: "200-400"`), чтобы исключить `HTTP 431` Caddy, обрывы по лимиту HTTP/2-заголовков CDN и каскадные `502`/`500` на многопоточной выгрузке (`I-008`, `ADR-0008`).
