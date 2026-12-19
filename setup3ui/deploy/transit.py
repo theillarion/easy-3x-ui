@@ -58,6 +58,7 @@ def prepare_transit(
     adding_clients: bool = False,
     extra_allow_disabled: Sequence[str] | set[str] | frozenset[str] = (),
     exclude_tags: Sequence[str] | set[str] | frozenset[str] = (),
+    allow_deactivate_transit: bool = False,
 ) -> TransitUpdate:
     """Validate both transit phases before the initial panel write."""
     tags = list(expected_tags) if expected_tags is not None else configured_inbound_tags(config, verify_sniffing=fresh)
@@ -70,7 +71,10 @@ def prepare_transit(
     )
     if not (inputs.outbounds or inputs.warp_outbounds) and not config["transit"]["allow_pending_exits"]:
         raise ValueError("Transit requires outbound files or transit.allow_pending_exits: true.")
-    update = prepare_role(directory, config, inputs, api, fresh=fresh, force=force, client_tags=tags)
+    update = prepare_role(
+        directory, config, inputs, api, fresh=fresh, force=force, client_tags=tags,
+        allow_deactivate_transit=allow_deactivate_transit,
+    )
     exits = frozenset(outbound["tag"] for outbound in inputs.outbounds)
     warp_exits = frozenset(outbound["tag"] for outbound in inputs.warp_outbounds)
     any_exits = bool(exits or warp_exits)

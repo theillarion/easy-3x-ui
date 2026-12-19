@@ -533,6 +533,7 @@ def apply_config(
                 expected_tags=expected, adding_clients=adding_clients,
                 extra_allow_disabled=disabled_configured_inbound_tags(current),
                 exclude_tags=deleted_inbound_tags,
+                allow_deactivate_transit=allow_remove_pinned,
             )
             role_update = transit.update
         else:
@@ -743,6 +744,7 @@ def apply_config(
                     directory, desired, inputs, api, force=force_role_conflicts,
                     adding_clients=adding_transit_clients,
                     exclude_tags=deleted_inbound_tags,
+                    allow_deactivate_transit=allow_remove_pinned,
                 )
                 role_update = apply_transit(
                     directory, api, transit,

@@ -343,6 +343,7 @@ def prepare_role(
     fresh: bool = False,
     force: bool = False,
     client_tags: Sequence[str] = (),
+    allow_deactivate_transit: bool = False,
 ) -> RoleUpdate:
     """Read the live state and compile the proposed template before any write."""
     database = directory / "db" / "x-ui.db"
@@ -370,6 +371,7 @@ def prepare_role(
         config, effective_inputs, _without_xray_revision(template) if config["role"] in ROLE_STRATEGIES else template,
         all_settings, previous, fresh=fresh, force=force, client_tags=client_tags,
         runtime_outbound_tags=runtime_outbound_tags,
+        allow_deactivate_transit=allow_deactivate_transit,
     )
     if config["role"] in ROLE_STRATEGIES:
         plan = replace(plan, template=revise_xray_template(template, plan.template))

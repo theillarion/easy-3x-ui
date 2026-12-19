@@ -23,7 +23,7 @@ from setup3ui.host.commands import run
 from setup3ui.host.docker import docker
 from setup3ui.host.files import atomic_write
 from setup3ui.panel.api import PanelAPI
-from setup3ui.panel.bootstrap import credentials, initialize_database
+from setup3ui.panel.bootstrap import credentials, initialize_database, resolve_credentials
 from setup3ui.panel.health import (
     database_subscription_enabled, verify_https, verify_local_reality_target, verify_subscriptions_disabled,
 )
@@ -216,7 +216,7 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
         if (read_role_state(directory, role).get(TRANSIT_PHASE) == "active"
                 or not config["transit"]["allow_pending_exits"]):
             raise ValueError("Resetting this transit requires at least one outbound file.")
-    username, password = credentials(auth, interactive=interactive)
+    username, password, generated_username, generated_password = resolve_credentials(auth, interactive=interactive)
     compose_config = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))
     image = compose_config["services"]["panel"]["image"]
     backup = backup_installation(directory)
@@ -290,6 +290,10 @@ def reset(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], *
             raise
     print(f"Previous database: {backup / 'x-ui.db'}")
     print(f"Panel: {panel_url}")
+    if generated_username:
+        print(f"Panel username: {username}")
+    if generated_password:
+        print(f"Panel password: {password}")
     print(f"Subscription base URL: {sub_url}" if subscription_enabled else "Local subscriptions are disabled.")
     print(f"Node API token: {token}")
 

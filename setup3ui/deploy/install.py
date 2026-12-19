@@ -25,7 +25,9 @@ from setup3ui.host.files import atomic_write, check_root_owned_directory
 from setup3ui.host.preflight import check_host
 from setup3ui.host.reality import check_external_target_loop
 from setup3ui.panel.api import PanelAPI
-from setup3ui.panel.bootstrap import credentials, initialize_database
+from setup3ui.panel.bootstrap import credentials, initialize_database, resolve_credentials
+
+_DEFAULT_CREDENTIALS = credentials
 from setup3ui.panel.clients import (
     has_exit_client, has_warp_exit_client, prepare_exit_client, prepare_warp_exit_client,
 )
@@ -119,6 +121,8 @@ def install(
     if existing:
         show_panels(existing)
         raise ValueError("An existing panel is running. Use discover to find its database before moving it.")
+    generated_username = False
+    generated_password = False
     if source:
         from setup3ui.panel.restore import backup_file, panel_paths, stage_database
 
@@ -127,7 +131,12 @@ def install(
         check_node_files(config)
         if interactive and os.isatty(0) and any(config.get(key) is None for key in ("admin_username", "admin_password")):
             stage("Panel credentials")
-        username, password = credentials(config, interactive=interactive)
+        if credentials is not _DEFAULT_CREDENTIALS:
+            username, password = credentials(config, interactive=interactive)
+        else:
+            username, password, generated_username, generated_password = resolve_credentials(
+                config, interactive=interactive,
+            )
     stage("Prepare Docker")
     prepare_docker(config.get("docker_user"))
     stage("Check ports and DNS")
@@ -336,6 +345,10 @@ def install(
         shutil.rmtree(directory)
         raise
     lines = [f"Panel: {panel_url}"]
+    if generated_username:
+        lines.append(f"Panel username: {username}")
+    if generated_password:
+        lines.append(f"Panel password: {password}")
     lines.append(f"Subscription base URL: {sub_url}" if subscription_enabled else "Local subscriptions are disabled.")
     if role == "panel" and source is None:
         lines.append("Enable 2FA in the panel settings.")

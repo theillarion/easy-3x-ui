@@ -346,6 +346,7 @@ def plan_role(
     force: bool = False,
     client_tags: Sequence[str] = (),
     runtime_outbound_tags: Sequence[str] = (),
+    allow_deactivate_transit: bool = False,
 ) -> RolePlan:
     """Build desired settings and identify edited or removed objects before writing."""
     role = config["role"]
@@ -420,7 +421,7 @@ def plan_role(
             before[RULE_ORDER] = [key for key in actual_rules if key in keys or key in owned or key in generated]
             if (
                 not (inputs.outbounds or inputs.warp_outbounds)
-                and not config["transit"]["allow_pending_exits"]
+                and not (allow_deactivate_transit and config["transit"]["allow_pending_exits"])
                 and (
                     previous.get(TRANSIT_PHASE) == "active"
                     or (active and _rule_key(active) in actual_rules and _rule_key(block) not in actual_rules)
