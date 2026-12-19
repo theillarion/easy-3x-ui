@@ -258,6 +258,44 @@ class InboundTemplateTests(TestCase):
                 for key in ("sessionIDPlacement", "sessionPlacement", "seqPlacement"):
                     self.assertNotIn(key, xhttp)
 
+        timeweb = json.loads((ASSETS / "templates" / "timeweb.json").read_text(encoding="utf-8"))
+        self.assertEqual(timeweb["remark"], "CDN (Timeweb)")
+        tw_xhttp = timeweb["streamSettings"]["xhttpSettings"]
+        self.assertEqual(tw_xhttp["uplinkHTTPMethod"], "GET")
+        self.assertEqual(tw_xhttp["uplinkDataPlacement"], "body")
+        self.assertEqual(tw_xhttp["sessionIDPlacement"], "query")
+        self.assertEqual(tw_xhttp["seqPlacement"], "query")
+        self.assertEqual(tw_xhttp["scMaxEachPostBytes"], "400000-800000")
+        self.assertEqual(tw_xhttp["xPaddingHeader"], "X-Request-ID")
+
+    def test_cdn_default_remarks_for_transit_non_transit_and_overrides(self) -> None:
+        self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")
+        self.assertEqual(inbounds.default_cdn_remark("yandex"), "CDN (Yandex)")
+        self.assertEqual(inbounds.default_cdn_remark("timeweb"), "CDN (Timeweb)")
+        self.assertEqual(inbounds.default_cdn_remark("selectel", role="transit"), "🇪🇺 AUTO CDN (Selectel)")
+        self.assertEqual(inbounds.default_cdn_remark("yandex", role="transit"), "🇪🇺 AUTO CDN (Yandex)")
+        self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO CDN (Timeweb)")
+
+        for provider, expected in (
+            ("selectel", "🇪🇺 AUTO CDN (Selectel)"),
+            ("yandex", "🇪🇺 AUTO CDN (Yandex)"),
+            ("timeweb", "🇪🇺 AUTO CDN (Timeweb)"),
+        ):
+            backend = {"provider": provider, "edge": "edge.example.org", "origin": "node.example.org", "port": 8080, "path": "/media/hls/a/index.m3u8"}
+            self.assertEqual(inbounds._cdn(backend, {"role": "transit"})["remark"], expected)
+            self.assertEqual(inbounds._cdn(backend, {"role": "exit"})["remark"], f"CDN ({provider.title()})")
+            self.assertEqual(inbounds._cdn(backend | {"remark": "Custom"}, {"role": "transit"})["remark"], "Custom")
+
+        custom_tpl = self.directory / "custom-timeweb.json"
+        tpl = json.loads((ASSETS / "templates" / "timeweb.json").read_text(encoding="utf-8"))
+        tpl["remark"] = "My Timeweb Template"
+        custom_tpl.write_text(json.dumps(tpl), encoding="utf-8")
+        inbound = inbounds._cdn(
+            {"provider": "timeweb", "edge": "edge.example.org", "port": 8080, "path": "/media/hls/a/index.m3u8"},
+            {"role": "transit", "inbound_templates": {"timeweb": str(custom_tpl)}},
+        )
+        self.assertEqual(inbound["remark"], "My Timeweb Template")
+
     def test_configured_and_disabled_inbound_tags_and_verify_transit_errors(self) -> None:
         out_a = self.directory / "transit-en1.json"
         out_a.write_text(

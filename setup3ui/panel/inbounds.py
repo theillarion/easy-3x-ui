@@ -258,12 +258,28 @@ def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+CDN_PROVIDER_LABELS = {
+    "selectel": "Selectel",
+    "yandex": "Yandex",
+    "timeweb": "Timeweb",
+}
+
+
+def default_cdn_remark(provider: str, *, role: str | None = None) -> str:
+    """Return the default inbound remark for a CDN backend."""
+    label = CDN_PROVIDER_LABELS.get(provider, provider.title())
+    if role == "transit":
+        return f"🇪🇺 AUTO CDN ({label})"
+    return f"CDN ({label})"
+
+
 def default_cdn_tag(backend: Mapping[str, Any]) -> str:
     """Distinguish a CDN listener using its local port and provider."""
     return f"in-{backend['port']}-xhttp-cdn-{backend['provider']}"
 
 
-def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+def build_cdn_inbound(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a local XHTTP CDN inbound dictionary from template and backend config."""
     inbound = _template(backend["provider"], config, network="xhttp", security="none")
     inbound.update(port=backend["port"], listen="127.0.0.1")
     stream = inbound["streamSettings"]
@@ -274,9 +290,14 @@ def _cdn(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any
     inbound["tag"] = backend.get("tag") or inbound.get("tag") or default_cdn_tag(backend)
     if "remark" in backend:
         inbound["remark"] = backend["remark"]
+    elif config.get("role") == "transit" and backend["provider"] not in (config.get("inbound_templates") or {}):
+        inbound["remark"] = default_cdn_remark(backend["provider"], role="transit")
     proxy["remark"] = host_remark(backend["edge"])
     _apply_role_sniffing(inbound, config)
     return inbound
+
+
+_cdn = build_cdn_inbound
 
 
 def _require_sniffing(tag: str, sniffing: object) -> None:

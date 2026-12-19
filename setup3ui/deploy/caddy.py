@@ -194,6 +194,11 @@ def render_caddy(
                 (
                     f"\t@xhttp{index} path {path} {path}/*",
                     f"\thandle @xhttp{index} {{",
+                    "\t\theader {",
+                    '\t\t\tCache-Control "no-store, no-cache"',
+                    '\t\t\tCDN-Cache-Control "no-store"',
+                    '\t\t\tX-Accel-Buffering "no"',
+                    "\t\t}",
                     f"\t\treverse_proxy 127.0.0.1:{backend['port']} {{",
                     "\t\t\tflush_interval -1",
                     "\t\t}",

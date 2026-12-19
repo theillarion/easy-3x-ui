@@ -48,6 +48,21 @@ class ConfigTests(TestCase):
         self.assertEqual(port_plan(caddy)["TCP REALITY"], 8444)
         self.assertEqual(port_plan(caddy)["Caddy HTTPS"], 443)
 
+        multi_cdn = validate_config(
+            self.base
+            | {
+                "https": "caddy",
+                "cdn": [
+                    {"provider": "selectel", "edge": "s.example.org", "port": 8081},
+                    {"provider": "timeweb", "edge": "t.example.org", "path": "/media/hls/aa11/index.m3u8"},
+                    {"provider": "yandex", "edge": "y.example.org", "path": "/media/hls/bb22/index.m3u8"},
+                ],
+                "inbound_templates": {"timeweb": "/etc/setup-3x-ui/templates/timeweb.json"},
+            }
+        )
+        self.assertEqual([item["port"] for item in multi_cdn["cdn"]], [8081, 8080, 8082])
+        self.assertEqual([item["provider"] for item in multi_cdn["cdn"]], ["selectel", "timeweb", "yandex"])
+
     def test_invalid_config(self) -> None:
         cases = (
             ({"https": "letsencrypt"}, "https must"),

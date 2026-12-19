@@ -81,7 +81,7 @@ class InteractiveTests(TestCase):
             "",
             "",
             "y",
-            "yandex",
+            "timeweb",
             "",
             "next.example.org",
             "",

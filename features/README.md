@@ -7,6 +7,8 @@ features/
 ├── README.md
 ├── auto-panel-credentials/
 │   └── README.md
+├── cdn-management/
+│   └── README.md
 ├── exit-ipv4-priority/
 │   └── README.md
 ├── exit-warp-route/
@@ -39,6 +41,7 @@ features/
 - `F-008` · [Автоматическая настройка subscription_hosts на центральной панели через API node-sync](panel-auto-subscription-hosts/README.md) · Готово
 - `F-009` · [Авторизация локальных команд через эфемерный admin-токен 3x-ui](local-admin-token-auth/README.md) · Готово
 - `F-010` · [Единый CLI-интерфейс и аутентификация для `exit`, `node` и `client`](unified-cli-interface/README.md) · Готово
+- `F-011` · [Управление CDN на действующем сервере, CLI-команды `cdn` и поддержка Timeweb](cdn-management/README.md) · Готово
 
 ## Как добавить идею
 

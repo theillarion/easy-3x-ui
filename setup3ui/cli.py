@@ -13,12 +13,14 @@ from typing import TYPE_CHECKING, Any
 
 from setup3ui.config import (
     AUTH_FIELDS,
+    CDN_PROVIDERS,
     DEFAULT_LOCAL_TARGET_PORT,
     DEFAULTS,
     DOMAIN,
     RUN_FIELDS,
     SNI_RUN_FIELDS,
     _run_options,
+    format_cdn_providers,
     is_local_reality,
     merge_config,
     port_plan,
@@ -965,11 +967,198 @@ def _exit_command(argv: list[str], prog: str) -> None:
         parser.exit(1, f"Error: {exc}\n")
 
 
+def _build_cdn_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=f"{prog} cdn", description="Manage CDN XHTTP backends.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    add = commands.add_parser("add", help="Add a CDN XHTTP backend and apply configuration.")
+    add.add_argument("--provider", choices=CDN_PROVIDERS, help="CDN provider template.")
+    add.add_argument("--edge", help="Public CDN domain (FQDN).")
+    add.add_argument("--origin", help="VPS origin domain (defaults to node.<domain>).")
+    add.add_argument("--path", help="XHTTP path or 'generate' (defaults to generate).")
+    add.add_argument("--port", type=int, help="Local Xray listener port (defaults to next free port >= 8080).")
+    add.add_argument("--remark", help="Inbound remark override.")
+    add.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    add.add_argument("--config", type=Path, help="YAML containing the local panel credentials.")
+    add.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
+    add.add_argument("--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.")
+
+    ls = commands.add_parser("list", help="List configured CDN backends.")
+    ls.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    ls.add_argument("--json", action="store_true", help="Print configured CDN backends as JSON.")
+
+    rm = commands.add_parser("remove", help="Remove a CDN XHTTP backend from this installation.")
+    rm.add_argument("--edge", help="Public CDN domain to remove.")
+    rm.add_argument("--port", type=int, help="Local Xray port of the CDN backend to remove.")
+    rm.add_argument("--yes", action="store_true", help="Confirm CDN removal without prompting.")
+    rm.add_argument("--install-dir", type=Path, default=Path(str(DEFAULTS["install_dir"])))
+    rm.add_argument("--config", type=Path, help="YAML containing the local panel credentials.")
+    rm.add_argument("--non-interactive", action="store_true", help="Fail instead of prompting in a terminal.")
+    rm.add_argument("--force-role-conflicts", action="store_true", help="Replace conflicting settings managed by the role.")
+    return parser
+
+
+def _prompt_cdn_add(
+    args: argparse.Namespace,
+    current: Mapping[str, Any],
+    *,
+    can_prompt: bool,
+) -> dict[str, Any]:
+    from setup3ui.panel.cdn import allocate_cdn_port, build_added_cdn_config
+
+    providers_hint = format_cdn_providers()
+    provider = args.provider
+    if not provider:
+        if not can_prompt:
+            raise ValueError("Specify --provider when adding a CDN non-interactively.")
+        provider = input(f"Provider ({providers_hint}): ").strip().lower()
+        if provider not in CDN_PROVIDERS:
+            raise ValueError(f"Choose {providers_hint}.")
+
+    edge = args.edge
+    if not edge:
+        if not can_prompt:
+            raise ValueError("Specify --edge when adding a CDN non-interactively.")
+        edge = input("Public CDN domain: ").strip()
+        if not edge:
+            raise ValueError("Public CDN domain is required.")
+
+    default_origin = str(current.get("origin_domain") or "")
+    origin = args.origin
+    if origin is None:
+        if can_prompt:
+            prompt = f"Origin domain [{default_origin}]: " if default_origin else "Origin domain: "
+            origin = input(prompt).strip() or default_origin
+        else:
+            origin = default_origin
+    if not origin:
+        raise ValueError("Specify --origin when origin_domain is not configured.")
+
+    path = args.path
+    if path is None:
+        path = (input("XHTTP path [generate]: ").strip() or "generate") if can_prompt else "generate"
+
+    port = args.port
+    if port is None:
+        suggested_port = allocate_cdn_port(current)
+        if can_prompt:
+            raw_port = input(f"Local XHTTP port [{suggested_port}]: ").strip()
+            if raw_port:
+                if not raw_port.isdecimal() or not 1 <= int(raw_port) <= 65535:
+                    raise ValueError("CDN port must be a port between 1 and 65535.")
+                port = int(raw_port)
+            else:
+                port = suggested_port
+        else:
+            port = suggested_port
+
+    return build_added_cdn_config(
+        current,
+        provider=provider,
+        edge=edge,
+        origin=origin,
+        path=path,
+        port=port,
+        remark=args.remark,
+    )
+
+
+def _select_cdn_remove(
+    args: argparse.Namespace,
+    current: Mapping[str, Any],
+    *,
+    can_prompt: bool,
+) -> dict[str, Any] | None:
+    from setup3ui.panel.cdn import list_cdns, resolve_cdn_target
+
+    items = list_cdns(current)
+    if not items:
+        raise ValueError("No CDN backends are configured on this installation.")
+    if args.edge is not None or args.port is not None:
+        target = dict(resolve_cdn_target(current, edge=args.edge, port=args.port))
+    else:
+        if not can_prompt:
+            raise ValueError("Specify --edge or --port when removing a CDN non-interactively.")
+        for idx, item in enumerate(items, 1):
+            print(f"{idx}. {item['provider']} | {item['edge']} -> {item['origin']}:{item['port']}{item['path']}")
+        choice = input("CDN number to remove: ").strip()
+        if not choice.isdecimal() or not 1 <= int(choice) <= len(items):
+            raise ValueError("Choose a CDN number from the list.")
+        target = dict(items[int(choice) - 1])
+    if not args.yes:
+        if not can_prompt:
+            raise ValueError("Removing a CDN requires confirmation. Use --yes to confirm.")
+        reply = input(
+            f"Back up installation and remove CDN {target['provider']} ({target['edge']}:{target['port']})? [y/N] "
+        ).strip().lower()
+        if reply not in {"y", "yes"}:
+            print("CDN removal cancelled.")
+            return None
+    return target
+
+
+def _cdn_command(argv: list[str], prog: str) -> None:
+    from setup3ui.deploy.managed import managed_directory, operation_lock
+    from setup3ui.deploy.reconfigure import apply_config
+    from setup3ui.panel.cdn import build_removed_cdn_config, list_cdns, validate_cdn_role
+
+    parser = _build_cdn_parser(prog)
+    args = parser.parse_args(argv)
+    try:
+        with operation_lock():
+            directory = managed_directory(args.install_dir)
+            current = read_config(directory / "config.yml", False, installed=True)
+            validate_cdn_role(current)
+            if args.command == "list":
+                items = list_cdns(current)
+                if args.json:
+                    print(json.dumps(items, indent=2, ensure_ascii=False))
+                elif not items:
+                    print("No CDN backends configured.")
+                else:
+                    for item in items:
+                        print(f"{item['provider']} | {item['edge']} -> {item['origin']}:{item['port']}{item['path']} | {item['remark']}")
+                return
+
+            can_prompt = sys.stdin.isatty() and not args.non_interactive
+            auth = read_config_yaml(args.config) if args.config else {}
+            if not isinstance(auth, dict):
+                raise ValueError("Authentication YAML must be a mapping.")
+
+            if args.command == "add":
+                desired = _prompt_cdn_add(args, current, can_prompt=can_prompt)
+                apply_config(
+                    directory,
+                    current,
+                    desired,
+                    auth,
+                    interactive=not args.non_interactive,
+                    force_role_conflicts=args.force_role_conflicts,
+                )
+                return
+
+            target = _select_cdn_remove(args, current, can_prompt=can_prompt)
+            if target is None:
+                return
+            desired = build_removed_cdn_config(current, target["port"])
+            apply_config(
+                directory,
+                current,
+                desired,
+                auth,
+                interactive=not args.non_interactive,
+                force_role_conflicts=args.force_role_conflicts,
+                allow_remove_cdn=True,
+            )
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse command arguments and run the selected setup step."""
     parser = argparse.ArgumentParser(
         description="Validate settings, check the host, or print Compose.",
-        epilog="Use 'client add --help' for clients, 'node --help' for direct nodes, or 'exit --help' for transit exits.",
+        epilog="Use 'client add --help' for clients, 'node --help' for direct nodes, 'exit --help' for transit exits, or 'cdn --help' for CDN backends.",
     )
     raw_args = sys.argv[1:] if argv is None else argv
     if raw_args[:1] == ["client"]:
@@ -981,7 +1170,8 @@ def main(argv: list[str] | None = None) -> None:
     if raw_args[:1] == ["exit"]:
         _exit_command(raw_args[1:], parser.prog)
         return
-        _node_command(raw_args[1:], parser.prog)
+    if raw_args[:1] == ["cdn"]:
+        _cdn_command(raw_args[1:], parser.prog)
         return
     parser.add_argument(
         "action",

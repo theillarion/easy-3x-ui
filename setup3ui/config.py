@@ -97,7 +97,15 @@ DEFAULT_WARP_BACKEND_PORT = 8445
 DEFAULT_WARP_LOCAL_TARGET_PORT = 9444
 DEFAULT_WARP_REMARK = "🇪🇺 AUTO WARP сервер"
 TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files", "warp_outbound_files"}
-INBOUND_TEMPLATES = {"reality", "direct_xhttp", "selectel", "yandex"}
+CDN_PROVIDERS = ("selectel", "yandex", "timeweb")
+INBOUND_TEMPLATES = {"reality", "direct_xhttp", *CDN_PROVIDERS}
+
+
+def format_cdn_providers() -> str:
+    """Format supported CDN provider names for prompts and error messages."""
+    if len(CDN_PROVIDERS) == 1:
+        return CDN_PROVIDERS[0]
+    return ", ".join(CDN_PROVIDERS[:-1]) + f" or {CDN_PROVIDERS[-1]}"
 CDN_FIELDS = {"provider", "edge", "path", "port", "remark", "origin", "tag"}
 AUTH_FIELDS = {"admin_username", "admin_password"}
 RUN_FIELDS = {"action", "backup_file", "confirm"}
@@ -870,13 +878,14 @@ def _subscription_hosts(config: Mapping[str, Any], force: bool) -> list[dict[str
 
 def _read_cdns(config: Mapping[str, Any], force: bool) -> list[dict[str, Any]]:
     cdns: list[dict[str, Any]] = []
+    used_ports: set[int] = set()
     for i, source in enumerate(config["cdn"]):
         label = f"cdn[{i}]"
         if not isinstance(source, dict):
             raise ValueError(f"{label} must be a mapping.")
         cdn = _clean_fields(source, CDN_FIELDS, label, force)
-        if cdn.get("provider") not in ("selectel", "yandex"):
-            raise ValueError(f"{label}.provider must be selectel or yandex.")
+        if cdn.get("provider") not in CDN_PROVIDERS:
+            raise ValueError(f"{label}.provider must be {format_cdn_providers()}.")
         for field in ("tag", "remark"):
             if field in cdn and (not isinstance(cdn[field], str) or not cdn[field].strip()):
                 raise ValueError(f"{label}.{field} must be a non-empty string.")
@@ -884,7 +893,13 @@ def _read_cdns(config: Mapping[str, Any], force: bool) -> list[dict[str, Any]]:
         cdn["origin"] = _hostname(cdn.get("origin", config.get("origin_domain")), f"{label}.origin")
         if cdn["origin"] in (config["panel_domain"], config["subscription_domain"]):
             raise ValueError(f"{label}.origin must differ from the panel and subscription domains.")
-        cdn.setdefault("port", 8080 + i)
+        if "port" not in cdn:
+            port = 8080
+            while port in used_ports:
+                port += 1
+            cdn["port"] = port
+        if type(cdn["port"]) is int:
+            used_ports.add(cdn["port"])
         path = cdn["path"] = xhttp_path(cdn.get("path", XHTTP_EXAMPLE), f"{label}.path")
         for other in cdns:
             if other["origin"] == cdn["origin"] and (

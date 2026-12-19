@@ -676,3 +676,182 @@ class ReconfigureTests(TestCase):
         ):
             reconfigure.apply_config(self.root, exit_cfg, exit_cfg, {}, interactive=False)
         self.assertFalse(any(c.args[0].startswith("panel/api/inbounds/update/") for c in api.call.call_args_list))
+
+    def test_reconfigure_transit_add_and_remove_cdn_keeps_endpoints_and_rolls_back(self) -> None:
+        import shutil
+        import sqlite3
+        from contextlib import closing
+        from setup3ui import ASSETS
+        from setup3ui.deploy.role_apply import finish_role
+        from setup3ui.deploy.transit import apply_transit, prepare_transit
+        from setup3ui.panel.roles import load_role_inputs
+
+        shutil.copytree(ASSETS / "roles", self.root / "roles")
+        shutil.copytree(ASSETS / "presets", self.root / "presets")
+        self.db.unlink(missing_ok=True)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE settings (key TEXT, value TEXT)")
+            db.execute("INSERT INTO settings VALUES ('subEnable', 'true')")
+        (self.backup / "x-ui.db").write_bytes(self.db.read_bytes())
+
+        exit_file = self.root / "transit-en1.json"
+        exit_file.write_text(
+            json.dumps({
+                "tag": "transit-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "en1.example.org"}},
+            }),
+            encoding="utf-8",
+        )
+        base = validate_config({
+            "role": "transit",
+            "https": "caddy",
+            "domain": "ru1.example.org",
+            "email": "ops@example.org",
+            "reality": True,
+            "direct_xhttp": True,
+            "pinned_exits_enabled": False,
+            "install_dir": str(self.root),
+            "transit": {"outbound_files": [str(exit_file)]},
+        })
+        added_backend = {
+            "provider": "timeweb",
+            "edge": "tw.example.org",
+            "origin": "node.ru1.example.org",
+            "port": 8080,
+            "path": "/media/hls/aabbccdd/index.m3u8",
+        }
+        with_cdn = validate_config(dict(base) | {"cdn": [added_backend]})
+        self.caddyfile.write_text(render_caddy(base), encoding="utf-8")
+        self.config.write_text(yaml.safe_dump(base), encoding="utf-8")
+        (self.backup / "compose.yml").write_bytes(self.compose_yaml.read_bytes())
+
+        inbounds_state = [
+            {"id": 1, "tag": "in-8444-tcp", "remark": base["reality_remark"], "enable": True, "protocol": "vless", "port": 8444, "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}, "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {}}},
+            {"id": 2, "tag": "in-8443-xhttp", "remark": base["direct_xhttp_remark"], "enable": True, "protocol": "vless", "port": 8443, "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]}, "streamSettings": {"network": "xhttp", "security": "reality", "realitySettings": {}, "xhttpSettings": {"path": "/"}}},
+        ]
+        xray_template = json.loads((ASSETS / "xray-default.json").read_text(encoding="utf-8"))
+        api = self.login.return_value
+
+        def fake_api(endpoint: str, body: dict | None = None, **_kwargs: object) -> object:
+            nonlocal xray_template
+            if endpoint.startswith("panel/api/hosts/byInbound/"):
+                inbound_id = int(endpoint.rsplit("/", 1)[-1])
+                if inbound_id == 1:
+                    return [{"hosts": ["ru1.example.org"], "port": 443, "remark": "ru1", "security": "same", "isDisabled": False}]
+                if inbound_id == 2:
+                    return [{"hosts": ["ru1.example.org"], "port": 8443, "remark": "ru1", "security": "same", "isDisabled": False, "muxParams": '{"enabled":false}'}]
+                return []
+            if endpoint == "panel/api/inbounds/list":
+                return inbounds_state
+            if endpoint == "panel/api/inbounds/add":
+                assert body is not None
+                new_id = len(inbounds_state) + 10
+                inbounds_state.append(body | {"id": new_id})
+                return {"id": new_id}
+            if endpoint.startswith("panel/api/inbounds/del/"):
+                del_id = int(endpoint.rsplit("/", 1)[-1])
+                inbounds_state[:] = [item for item in inbounds_state if item["id"] != del_id]
+                return {}
+            if endpoint == "panel/api/xray/":
+                return {"xraySetting": json.dumps(xray_template), "outboundTestUrl": "https://www.google.com/generate_204"}
+            if endpoint == "panel/api/xray/update":
+                assert body is not None
+                xray_template = json.loads(body["xraySetting"])
+                return {}
+            if endpoint == "panel/api/setting/all":
+                return {"subEnable": True}
+            if endpoint == "panel/api/xray/routeTest":
+                return {"outboundTag": "blocked"}
+            return {}
+
+        api.call.side_effect = fake_api
+        with (
+            patch("setup3ui.deploy.role_apply.check_xray"),
+            patch("setup3ui.deploy.transit.check_xray"),
+            patch("setup3ui.deploy.role_apply.verify_running_xray"),
+            patch("setup3ui.deploy.transit.verify_running_xray"),
+            patch("setup3ui.deploy.transit._wait_for_exit", return_value=True),
+            patch("setup3ui.deploy.reconfigure.verify_restored_xray"),
+        ):
+            initial = prepare_transit(self.root, base, load_role_inputs(base), api, fresh=True)
+            role_update = apply_transit(self.root, api, initial)
+            finish_role(self.root, base, role_update)
+            (self.backup / "Caddyfile").write_text(self.caddyfile.read_text(encoding="utf-8"), encoding="utf-8")
+            (self.backup / "config.yml").write_text(self.config.read_text(encoding="utf-8"), encoding="utf-8")
+            (self.backup / "role-state.json").write_bytes((self.root / "role-state.json").read_bytes())
+            api.call.reset_mock()
+
+            reconfigure.apply_config(self.root, base, with_cdn, {}, interactive=False)
+            added_calls = [c.args[1] for c in api.call.call_args_list if c.args[0] == "panel/api/inbounds/add"]
+            self.assertEqual(len(added_calls), 1)
+            self.assertEqual(added_calls[0]["tag"], "in-8080-xhttp-cdn-timeweb")
+            self.assertEqual(added_calls[0]["remark"], "🇪🇺 AUTO CDN (Timeweb)")
+            caddy_text = self.caddyfile.read_text(encoding="utf-8")
+            self.assertIn("node.ru1.example.org {", caddy_text)
+            self.assertIn('Cache-Control "no-store, no-cache"', caddy_text)
+            route_rule = next(
+                r for r in xray_template["routing"]["rules"] if r.get("ruleTag") == "easy-3x-ui-transit-route"
+            )
+            self.assertEqual(route_rule["balancerTag"], "proxy")
+            self.assertIn("in-8080-xhttp-cdn-timeweb", route_rule["inboundTag"])
+
+            # Existing CDN endpoints on transit cannot be modified in place.
+            edited_cdn = validate_config(dict(base) | {"cdn": [added_backend | {"edge": "other.example.org"}]})
+            with self.assertRaisesRegex(ValueError, "Keep existing CDN endpoints"):
+                reconfigure.apply_config(self.root, with_cdn, edited_cdn, {}, interactive=False)
+
+            # Removing CDN without allow_remove_cdn is still rejected.
+            with self.assertRaisesRegex(ValueError, "Keep existing CDN ports"):
+                reconfigure.apply_config(self.root, with_cdn, base, {}, interactive=False)
+
+            # Failure during transit CDN removal restores backup cleanly.
+            self.fail_first_health_check()
+            self.caddyfile.write_text(render_caddy(with_cdn), encoding="utf-8")
+            self.config.write_text(yaml.safe_dump(with_cdn), encoding="utf-8")
+            saved_role_state = (self.root / "role-state.json").read_bytes()
+            (self.backup / "Caddyfile").write_text(self.caddyfile.read_text(encoding="utf-8"), encoding="utf-8")
+            (self.backup / "config.yml").write_text(self.config.read_text(encoding="utf-8"), encoding="utf-8")
+            (self.backup / "role-state.json").write_bytes(saved_role_state)
+            with self.assertRaisesRegex(ValueError, "HTTPS check failed"):
+                reconfigure.apply_config(self.root, with_cdn, base, {}, interactive=False, allow_remove_cdn=True)
+            self.restore.assert_called_once_with(self.root, self.backup)
+            self.assertEqual(yaml.safe_load(self.config.read_text(encoding="utf-8"))["cdn"], with_cdn["cdn"])
+            self.assertEqual((self.root / "role-state.json").read_bytes(), saved_role_state)
+
+            # Clean CDN removal deletes inbound, updates Caddyfile, and removes tag from transit rules.
+            self.health.side_effect = None
+            if not any(item["port"] == 8080 for item in inbounds_state):
+                inbounds_state.append(added_calls[0] | {"id": 99})
+            reconfigure.apply_config(self.root, with_cdn, base, {}, interactive=False, allow_remove_cdn=True)
+            del_calls = [c.args[0] for c in api.call.call_args_list if c.args[0].startswith("panel/api/inbounds/del/")]
+            self.assertTrue(any(ep.startswith("panel/api/inbounds/del/") for ep in del_calls))
+            self.assertNotIn("node.ru1.example.org {", self.caddyfile.read_text(encoding="utf-8"))
+            route_rule_after = next(
+                r for r in xray_template["routing"]["rules"] if r.get("ruleTag") == "easy-3x-ui-transit-route"
+            )
+            self.assertNotIn("in-8080-xhttp-cdn-timeweb", route_rule_after["inboundTag"])
+
+    def test_reconfigure_non_transit_remove_cdn_restarts_xray(self) -> None:
+        backend = {
+            "provider": "selectel",
+            "edge": "sel.example.org",
+            "origin": "node.example.org",
+            "port": 8080,
+            "path": "/media/hls/aabbccdd/index.m3u8",
+        }
+        with_cdn = validate_config(dict(self.current) | {"cdn": [backend]})
+        self.caddyfile.write_text(render_caddy(with_cdn), encoding="utf-8")
+        self.config.write_text(yaml.safe_dump(with_cdn), encoding="utf-8")
+        api = self.login.return_value
+        api.call.side_effect = lambda ep, *_a, **_k: (
+            [{"id": 5, "port": 8080, "tag": "in-8080-xhttp-cdn-selectel", "protocol": "vless", "streamSettings": {"network": "xhttp", "security": "none"}}]
+            if ep == "panel/api/inbounds/list"
+            else {}
+        )
+        reconfigure.apply_config(self.root, with_cdn, self.current, {}, interactive=False, allow_remove_cdn=True)
+        called = [c.args[0] for c in api.call.call_args_list]
+        self.assertIn("panel/api/inbounds/del/5", called)
+        self.assertIn("panel/api/server/restartXrayService", called)
+        self.assertNotIn("node.example.org {", self.caddyfile.read_text(encoding="utf-8"))

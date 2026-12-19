@@ -520,3 +520,9 @@ class CliDispatchTests(TestCase):
             self.assertTrue(login_fn.call_args.kwargs["interactive"])
             cli.main(["node", "add", "--name", "N1", "--url", "https://n1.example.org/p/", "--token-file", str(auth_cfg), "--inbound", "all", "--install-dir", str(self.directory), "--config", str(auth_cfg), "--non-interactive"])
             self.assertFalse(login_fn.call_args.kwargs["interactive"])
+
+    def test_cdn_subcommand_dispatch_exits_cleanly_on_help(self) -> None:
+        with self.assertRaises(SystemExit) as helped:
+            cli.main(["cdn", "--help"])
+        self.assertEqual(helped.exception.code, 0)
+        self.assertIn("Manage CDN XHTTP backends", self.stdout.getvalue())

@@ -1,0 +1,62 @@
+{
+  "enable": true,
+  "remark": "CDN (Timeweb)",
+  "listen": "127.0.0.1",
+  "port": 8080,
+  "protocol": "vless",
+  "expiryTime": 0,
+  "total": 0,
+  "settings": {
+    "clients": [],
+    "decryption": "none",
+    "encryption": "none"
+  },
+  "sniffing": {
+    "enabled": true,
+    "destOverride": [
+      "http",
+      "tls",
+      "quic"
+    ]
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "none",
+    "externalProxy": [
+      {
+        "forceTls": "tls",
+        "dest": "edge.example.org",
+        "port": 443,
+        "remark": "Timeweb CDN"
+      }
+    ],
+    "xhttpSettings": {
+      "path": "/media/hls/7f42a9c1/index.m3u8",
+      "mode": "packet-up",
+      "uplinkHTTPMethod": "GET",
+      "uplinkDataPlacement": "body",
+      "sessionIDPlacement": "query",
+      "sessionIDKey": "session",
+      "seqPlacement": "query",
+      "seqKey": "part",
+      "scMaxEachPostBytes": "400000-800000",
+      "scMaxBufferedPosts": 48,
+      "scMinPostsIntervalMs": "50-100",
+      "xPaddingBytes": "550-1450",
+      "xPaddingObfsMode": true,
+      "xPaddingPlacement": "header",
+      "xPaddingHeader": "X-Request-ID",
+      "xPaddingMethod": "tokenish",
+      "noSSEHeader": false,
+      "enableXmux": true,
+      "xmux": {
+        "maxConcurrency": "4-8",
+        "maxConnections": 0,
+        "cMaxReuseTimes": 0,
+        "hMaxRequestTimes": "600-900",
+        "hMaxReusableSecs": "1800-3000",
+        "hKeepAlivePeriod": 0
+      }
+    }
+  }
+}

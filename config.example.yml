@@ -48,9 +48,13 @@ nftguard:
 # inbound_templates:
 #   direct_xhttp: /etc/setup-3x-ui/templates/direct-xhttp.json
 cdn:
+  # Supported providers: selectel, yandex, timeweb.
   - provider: selectel
     edge: edge.example.com
     path: /media/hls/9636f214/index.m3u8
   - provider: yandex
     edge: edge2.example.com
     path: generate
+#   - provider: timeweb
+#     edge: edge3.example.com
+#     path: generate

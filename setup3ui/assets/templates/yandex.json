@@ -1,6 +1,6 @@
 {
   "enable": true,
-  "remark": "CDN-XHTTP (Yandex, header)",
+  "remark": "CDN (Yandex)",
   "listen": "127.0.0.1",
   "port": 8080,
   "protocol": "vless",

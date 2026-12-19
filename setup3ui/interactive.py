@@ -8,11 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from setup3ui.config import (
+    CDN_PROVIDERS,
     DEFAULTS,
     NFTGUARD_DEFAULTS,
     REALITY_SNI_MODES,
     ROLES,
     _hostname,
+    format_cdn_providers,
     is_local_reality,
     merge_config,
     nftguard_allowlist,
@@ -486,8 +488,8 @@ def ask_config(
             cdns.append(
                 {
                     "provider": questions.value(
-                        f"{key}.provider", "Provider (selectel or yandex)", "selectel",
-                        lambda value: _choice(value, ("selectel", "yandex"), "Choose selectel or yandex."),
+                        f"{key}.provider", f"Provider ({format_cdn_providers()})", "selectel",
+                        lambda value: _choice(value, CDN_PROVIDERS, f"Choose {format_cdn_providers()}."),
                     ),
                     "edge": questions.value(
                         f"{key}.edge", "Public CDN domain", f"edge{index + 1 if index else ''}.{domain}",

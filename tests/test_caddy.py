@@ -41,8 +41,35 @@ class CaddyRenderTests(TestCase):
 
     def test_transit_local_with_cdn_keeps_distinct_origin_on_443(self) -> None:
         config = validate_config(
-            self.base | {"cdn": [{"provider": "selectel", "edge": "edge.example.org"}]}
+            self.base
+            | {
+                "cdn": [
+                    {"provider": "selectel", "edge": "edge1.example.org", "path": "/media/hls/a1/index.m3u8"},
+                    {"provider": "yandex", "edge": "edge2.example.org", "path": "/media/hls/b2/index.m3u8"},
+                    {"provider": "timeweb", "edge": "edge3.example.org", "path": "/media/hls/c3/index.m3u8"},
+                ]
+            }
         )
         caddyfile = render_caddy(config)
         self.assertIn("node.ru1.example.org {\n\timport public_tls", caddyfile)
         self.assertIn("https://ru1.example.org:9443 {", caddyfile)
+        for index, port in enumerate((8080, 8081, 8082)):
+            self.assertIn(
+                f"\t@xhttp{index} path /media/hls/"
+                f"{('a1', 'b2', 'c3')[index]}/index.m3u8 /media/hls/{('a1', 'b2', 'c3')[index]}/index.m3u8/*",
+                caddyfile,
+            )
+            self.assertIn(
+                f"\thandle @xhttp{index} {{\n"
+                "\t\theader {\n"
+                '\t\t\tCache-Control "no-store, no-cache"\n'
+                '\t\t\tCDN-Cache-Control "no-store"\n'
+                '\t\t\tX-Accel-Buffering "no"\n'
+                "\t\t}\n"
+                f"\t\treverse_proxy 127.0.0.1:{port} {{\n"
+                "\t\t\tflush_interval -1\n"
+                "\t\t}\n"
+                "\t}",
+                caddyfile,
+            )
+        self.assertIn("\thandle {\n\t\troot * /srv\n\t\tfile_server\n\t}\n}", caddyfile)

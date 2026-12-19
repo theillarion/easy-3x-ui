@@ -163,6 +163,9 @@ def apply_transit(
     """Activate the prepared configuration or leave its verified client block in place."""
     update = prepared.update
     if not prepared.transition:
+        if enable_clients is not None:
+            enable_clients()
+            _verify_client_scope(api, prepared.tags, prepared.allow_disabled)
         if not (prepared.exits or prepared.warp_exits):
             verify_blocked(api, prepared.tags)
         write_role(directory, api, update, before_write=before_write)

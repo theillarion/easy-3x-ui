@@ -16,6 +16,16 @@
 
 ## [Unreleased]
 
+### Добавлено
+
+- Поддержка CDN-провайдера `timeweb`: встроенный шаблон `setup3ui/assets/templates/timeweb.json` (`GET` + `body`, `session`/`part` в query, `X-Request-ID`, `xmux`), валидация в `config.py` и выбор в интерактивном мастере (`F-011`).
+- CLI-команды `setup-3x-ui cdn {add,list,remove}` для всех ролей с `https: caddy`, кроме `panel` (`transit`, `exit`, `none`), с интерактивным опросом и флагами `--provider`, `--edge`, `--origin`, `--path`, `--port`, `--remark`, `--yes`, `--non-interactive` и автоматическим подбором свободного порта от `8080`.
+- Анти-кэш заголовки Caddy для всех маршрутов `@xhttpN` (`Cache-Control "no-store, no-cache"`, `CDN-Cache-Control "no-store"`, `X-Accel-Buffering "no"`).
+
+### Изменено
+
+- Снято ограничение `reconfigure.py` на безопасное добавление и удаление CDN-маршрутов на действующем `role: transit` с автоматическим включением в **AUTO** (`proxy`) и откатом из бэкапа при сбое; дефолтные примечания шаблонов обновлены до `CDN (Selectel)` / `CDN (Yandex)` / `CDN (Timeweb)` и `🇪🇺 AUTO CDN (<Провайдер>)` на `role: transit`.
+
 ## [0.8.1] - 2026-12-19
 
 ### Добавлено

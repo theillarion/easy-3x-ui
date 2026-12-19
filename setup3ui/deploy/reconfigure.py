@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,7 @@ from setup3ui.panel.clients import (
 )
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _cdn, _pinned_inbounds, _warp_reality, add_inbound, default_reality_tag, default_warp_tag,
+    _pinned_inbounds, _warp_reality, add_inbound, build_cdn_inbound, default_reality_tag, default_warp_tag,
     disabled_configured_inbound_tags, host_remark, inbound_remark, pinned_host_remark, prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
@@ -184,6 +184,7 @@ def apply_config(
     interactive: bool = True,
     force_role_conflicts: bool = False,
     allow_remove_pinned: bool = False,
+    allow_remove_cdn: bool = False,
 ) -> None:
     """Apply supported config changes with rollback from a local snapshot."""
     import yaml
@@ -207,7 +208,9 @@ def apply_config(
             raise ValueError(f"Changing {key} on an existing install is unavailable.")
     previous_cdns = {item["port"]: item for item in current["cdn"]}
     next_cdns = {item["port"]: item for item in desired["cdn"]}
-    if previous_cdns.keys() - next_cdns.keys():
+    removed_cdns = previous_cdns.keys() - next_cdns.keys()
+    kept_cdns = previous_cdns.keys() & next_cdns.keys()
+    if removed_cdns and not allow_remove_cdn:
         raise ValueError("Keep existing CDN ports when applying a config.")
     added = next_cdns.keys() - previous_cdns.keys()
     needed_ports = set(added)
@@ -288,14 +291,13 @@ def apply_config(
     role = desired.get("role", "none")
     if role == "transit" and (
         changed & LOCKED_TRANSIT_KEYS
-        or added
         or (not allow_remove_pinned and removed_warp_inbound)
         or (has_caddy_xhttp_l4(current) and not has_caddy_xhttp_l4(desired))
         or (not allow_remove_pinned and has_pinned_exits(current) and not has_pinned_exits(desired))
         or (not allow_remove_pinned and bool(removed_pinned))
     ):
         raise ValueError("Keep the existing client transports when reapplying a transit role.")
-    for port in previous_cdns:
+    for port in kept_cdns:
         if previous_cdns[port]["provider"] != next_cdns[port]["provider"]:
             raise ValueError(f"Provider of the existing CDN on {port} cannot change.")
         if role == "transit" and any(
@@ -484,11 +486,22 @@ def apply_config(
                 except ValueError:
                     pass
 
-        for port in sorted(previous_cdns):
+        if allow_remove_cdn:
+            for port in sorted(removed_cdns):
+                deleted_inbound_tags.add(build_cdn_inbound(previous_cdns[port], current)["tag"])
+                try:
+                    entry = listener(inbounds, port, "xhttp", "none")
+                    deleted_inbound_ids.append(entry["id"])
+                    if isinstance(entry.get("tag"), str) and entry["tag"]:
+                        deleted_inbound_tags.add(entry["tag"])
+                except ValueError:
+                    pass
+
+        for port in sorted(kept_cdns):
             backend = next_cdns[port]
             previous = listener(inbounds, port, "xhttp", "none")
             inbound = deepcopy(previous)
-            template = _cdn(backend, desired)
+            template = build_cdn_inbound(backend, desired)
             if any(previous_cdns[port].get(key) != backend.get(key) for key in ("path", "edge", "remark")):
                 _sync_cdn(inbound, backend)
             if role == "exit":
@@ -518,11 +531,13 @@ def apply_config(
     if apply_role:
         assert api is not None
         if role == "transit":
+            added_cdn_tags = [build_cdn_inbound(next_cdns[port], desired)["tag"] for port in sorted(added)]
             added_tags = (
                 ([saved_tags["warp_tag"]] if added_warp_inbound else [])
                 + [tag for item in added_pinned for tag in item.inbound_tags]
+                + added_cdn_tags
             )
-            adding_clients = bool(added_warp_inbound or added_pinned)
+            adding_clients = bool(added_warp_inbound or added_pinned or added)
             expected = (
                 [*observed_tags, *added_tags]
                 if (local_inbounds and adding_clients)
@@ -649,24 +664,34 @@ def apply_config(
             for pinned_domain, pinned_port in need_pinned_stage:
                 verify_local_reality_target(pinned_domain, pinned_port, directory / "www")
 
-        adding_transit_clients = bool(added_warp_inbound or added_pinned)
+        adding_transit_clients = bool(added_warp_inbound or added_pinned or added)
+
+        def add_cdn_inbounds(ports: Iterable[int]) -> None:
+            assert api is not None
+            for port in sorted(ports):
+                mark_database_write()
+                inbound = build_cdn_inbound(next_cdns[port], desired)
+                inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
+                add_inbound(api, inbound, desired)
 
         def create_transit_clients() -> None:
             assert api is not None
-            image = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))["services"]["panel"]["image"]
-            if added_warp_inbound:
-                inbound = _warp_reality(image, dict(desired) | saved_tags)
-                inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
-                mark_database_write()
-                add_inbound(api, inbound, desired)
-            for item in added_pinned:
-                xhttp_addr = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
-                xhttp_label = pinned_host_remark(xhttp_addr, item.slug)
-                for inbound, flag_host in _pinned_inbounds(image, desired, item):
-                    inbound["remark"] = inbound_remark(desired, inbound["remark"], flags, flag_host=flag_host)
+            if added_warp_inbound or added_pinned:
+                image = yaml.safe_load((directory / "compose.yml").read_text(encoding="utf-8"))["services"]["panel"]["image"]
+                if added_warp_inbound:
+                    inbound = _warp_reality(image, dict(desired) | saved_tags)
+                    inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
                     mark_database_write()
-                    is_xhttp = inbound["streamSettings"]["network"] == "xhttp"
-                    add_inbound(api, inbound, desired, host_label=xhttp_label if is_xhttp else None)
+                    add_inbound(api, inbound, desired)
+                for item in added_pinned:
+                    xhttp_addr = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
+                    xhttp_label = pinned_host_remark(xhttp_addr, item.slug)
+                    for inbound, flag_host in _pinned_inbounds(image, desired, item):
+                        inbound["remark"] = inbound_remark(desired, inbound["remark"], flags, flag_host=flag_host)
+                        mark_database_write()
+                        is_xhttp = inbound["streamSettings"]["network"] == "xhttp"
+                        add_inbound(api, inbound, desired, host_label=xhttp_label if is_xhttp else None)
+            add_cdn_inbounds(added)
             api.call("panel/api/server/restartXrayService", {})
 
         if deleted_inbound_ids:
@@ -694,7 +719,8 @@ def apply_config(
         if pending_timeout is not None:
             print(f"Transit client traffic remains blocked. Backup: {backup}.")
             raise pending_timeout
-        if api and (changes or added):
+        non_transit_added = set() if transit else set(added)
+        if api and (changes or non_transit_added):
             if guard is not None:
                 assert original_template is not None and transit is not None
                 write_xray(api, original_template, guard, outbound_url, before_write=mark_database_write)
@@ -709,11 +735,7 @@ def apply_config(
                         sensitive=True,
                         write=True,
                     )
-            for port in sorted(added):
-                mark_database_write()
-                inbound = _cdn(next_cdns[port], desired)
-                inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
-                add_inbound(api, inbound, desired)
+            add_cdn_inbounds(non_transit_added)
             api.call("panel/api/server/restartXrayService", {})
             observed = {item["id"]: item for item in read_inbounds(api)}
             for inbound in changes:
@@ -729,6 +751,9 @@ def apply_config(
                     )
                 if role == "exit" and (current_item.get("sniffing") or {}).get("routeOnly") is not False:
                     raise ValueError(f"3x-ui did not retain sniffing.routeOnly: false for ID {inbound['id']}.")
+        elif deleted_inbound_ids and not transit:
+            assert api is not None
+            api.call("panel/api/server/restartXrayService", {})
         if aliases:
             assert api is not None and original_template is not None and translated_template is not None
             runtime, _, _ = _xray_from_api(api)
