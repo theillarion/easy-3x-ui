@@ -56,12 +56,13 @@ class ConfigTests(TestCase):
                     {"provider": "selectel", "edge": "s.example.org", "port": 8081},
                     {"provider": "timeweb", "edge": "t.example.org", "path": "/media/hls/aa11/index.m3u8"},
                     {"provider": "yandex", "edge": "y.example.org", "path": "/media/hls/bb22/index.m3u8"},
+                    {"provider": "vk", "edge": "vk-edge.example.org", "path": "generate"},
                 ],
-                "inbound_templates": {"timeweb": "/etc/setup-3x-ui/templates/timeweb.json"},
+                "inbound_templates": {"vk": "/etc/setup-3x-ui/templates/vk.json"},
             }
         )
-        self.assertEqual([item["port"] for item in multi_cdn["cdn"]], [8081, 8080, 8082])
-        self.assertEqual([item["provider"] for item in multi_cdn["cdn"]], ["selectel", "timeweb", "yandex"])
+        self.assertEqual([item["port"] for item in multi_cdn["cdn"]], [8081, 8080, 8082, 8083])
+        self.assertEqual([item["provider"] for item in multi_cdn["cdn"]], ["selectel", "timeweb", "yandex", "vk"])
 
     def test_invalid_config(self) -> None:
         cases = (

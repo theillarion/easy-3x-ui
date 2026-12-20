@@ -1,0 +1,52 @@
+{
+  "enable": true,
+  "remark": "CDN (VK)",
+  "listen": "127.0.0.1",
+  "port": 8080,
+  "protocol": "vless",
+  "expiryTime": 0,
+  "total": 0,
+  "settings": {
+    "clients": [],
+    "decryption": "none",
+    "encryption": "none"
+  },
+  "sniffing": {
+    "enabled": true,
+    "destOverride": [
+      "http",
+      "tls",
+      "quic"
+    ]
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "none",
+    "externalProxy": [
+      {
+        "forceTls": "tls",
+        "dest": "edge.example.org",
+        "port": 443,
+        "remark": "VK CDN"
+      }
+    ],
+    "xhttpSettings": {
+      "path": "/media/hls/7f42a9c1/index.m3u8",
+      "mode": "packet-up",
+      "uplinkHTTPMethod": "GET",
+      "uplinkDataPlacement": "body",
+      "sessionIDPlacement": "query",
+      "sessionIDKey": "session",
+      "seqPlacement": "query",
+      "seqKey": "part",
+      "scMaxEachPostBytes": "100000-300000",
+      "scMaxBufferedPosts": 64,
+      "scMinPostsIntervalMs": "20-45",
+      "xPaddingBytes": "550-1450",
+      "xPaddingObfsMode": true,
+      "xPaddingKey": "_t",
+      "xPaddingPlacement": "query",
+      "xPaddingMethod": "tokenish"
+    }
+  }
+}

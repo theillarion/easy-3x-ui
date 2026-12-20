@@ -1,8 +1,8 @@
-# Caddy with two CDN backends.
+# Caddy with multiple CDN backends.
 # Set both admin fields in a private copy for a fresh install from YAML.
 # admin_username: vpn-admin
 # admin_password: "change this password"
-domain: example.com
+domain: msk.example.com
 email: admin@example.com
 # role: none  # panel, transit or exit use a dedicated profile.
 # For panel only. The profile starts with an empty list.
@@ -48,13 +48,16 @@ nftguard:
 # inbound_templates:
 #   direct_xhttp: /etc/setup-3x-ui/templates/direct-xhttp.json
 cdn:
-  # Supported providers: selectel, yandex, timeweb.
+  # Supported providers: selectel, yandex, timeweb, vk.
   - provider: selectel
-    edge: edge.example.com
+    edge: edge-selectel.msk.example.com
     path: /media/hls/9636f214/index.m3u8
   - provider: yandex
-    edge: edge2.example.com
+    edge: edge-yandex.msk.example.com
     path: generate
 #   - provider: timeweb
-#     edge: edge3.example.com
+#     edge: edge-timeweb.msk.example.com
 #     path: generate
+  - provider: vk
+    edge: edge-vk.msk.example.com
+    path: generate

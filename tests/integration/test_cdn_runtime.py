@@ -332,7 +332,7 @@ class CdnRuntimeIntegrationTests(TestCase):
                 "--non-interactive",
             ])
 
-        # 3. Add two CDN backends (timeweb + selectel) on live transit via CLI without --config.
+        # 3. Add two CDN backends (VK + Selectel) on live transit via CLI without --config.
         with (
             patch.object(managed_mod, "operation_lock", lambda: contextlib.nullcontext()),
             patch.object(managed_mod, "managed_directory", return_value=transit_dir),
@@ -340,9 +340,9 @@ class CdnRuntimeIntegrationTests(TestCase):
         ):
             cli.main([
                 "cdn", "add",
-                "--provider", "timeweb",
-                "--edge", "tw.example.org",
-                "--path", "/media/hls/tw01/index.m3u8",
+                "--provider", "vk",
+                "--edge", "vk-edge.example.org",
+                "--path", "/media/hls/vk01/index.m3u8",
                 "--install-dir", str(transit_dir),
                 "--non-interactive",
             ])
@@ -364,10 +364,10 @@ class CdnRuntimeIntegrationTests(TestCase):
             cli.main(["cdn", "list", "--install-dir", str(transit_dir), "--json"])
         listed = json.loads(list_out.getvalue())
         self.assertEqual([item["port"] for item in listed], [8080, 8081])
-        self.assertEqual([item["remark"] for item in listed], ["🇪🇺 AUTO MOBILE 📱 (Timeweb)", "🇪🇺 AUTO MOBILE 📱 (Selectel)"])
+        self.assertEqual([item["remark"] for item in listed], ["🇪🇺 AUTO MOBILE 📱 (VK)", "🇪🇺 AUTO MOBILE 📱 (Selectel)"])
 
         # 4. Verify live Caddy anti-cache headers on CDN path and clean decoy site at root.
-        _, cdn_headers = _https_get_local(origin_host, 443, "/media/hls/tw01/index.m3u8", cafile=pebble_ca)
+        _, cdn_headers = _https_get_local(origin_host, 443, "/media/hls/vk01/index.m3u8", cafile=pebble_ca)
         self.assertEqual(cdn_headers.get("cache-control"), "no-store, no-cache")
         self.assertEqual(cdn_headers.get("cdn-cache-control"), "no-store")
         self.assertEqual(cdn_headers.get("x-accel-buffering"), "no")
@@ -388,7 +388,7 @@ class CdnRuntimeIntegrationTests(TestCase):
 
         # Verify Xray routeTest sends both CDN inbounds into AUTO proxy.
         transit_api = reconfigure._login(transit_dir, read_config(transit_dir / "config.yml", False, installed=True), {}, interactive=False)
-        for tag in ("in-8080-xhttp-cdn-timeweb", "in-8081-xhttp-cdn-selectel"):
+        for tag in ("in-8080-xhttp-cdn-vk", "in-8081-xhttp-cdn-selectel"):
             route = transit_api.call(
                 "panel/api/xray/routeTest",
                 {"ip": "1.1.1.1", "inboundTag": tag, "port": 443, "network": "tcp"},
@@ -418,7 +418,7 @@ class CdnRuntimeIntegrationTests(TestCase):
             time.sleep(0.5)
         self.assertEqual(len(adopted_cdn), 2)
         for row, expected_edge in (
-            (next(e for e in adopted_cdn if e["port"] == 8080), "tw.example.org"),
+            (next(e for e in adopted_cdn if e["port"] == 8080), "vk-edge.example.org"),
             (next(e for e in adopted_cdn if e["port"] == 8081), "sel.example.org"),
         ):
             stream = json.loads(row["streamSettings"]) if isinstance(row["streamSettings"], str) else row["streamSettings"]
@@ -428,6 +428,7 @@ class CdnRuntimeIntegrationTests(TestCase):
             self.assertEqual(stream["externalProxy"][0]["port"], 443)
             self.assertEqual(stream["externalProxy"][0]["forceTls"], "tls")
             hosts = panel_api.call(f"panel/api/hosts/byInbound/{row['id']}", sensitive=True) or []
+            self.assertLessEqual(len(hosts), 1)
             if hosts:
                 self.assertEqual(hosts[0]["hosts"], [f"{expected_edge}:443"])
                 self.assertEqual(hosts[0]["port"], 443)
@@ -441,7 +442,7 @@ class CdnRuntimeIntegrationTests(TestCase):
             redirect_stdout(StringIO()),
         ):
             cli.main([
-                "cdn", "remove", "--edge", "tw.example.org", "--yes",
+                "cdn", "remove", "--edge", "vk-edge.example.org", "--yes",
                 "--install-dir", str(transit_dir), "--non-interactive",
             ])
         after_first_rm = read_config(transit_dir / "config.yml", False, installed=True)

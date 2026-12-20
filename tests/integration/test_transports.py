@@ -41,7 +41,7 @@ class TransportTests(TestCase):
             directory = root / "install"
             project = root.name
             external = free_port()
-            socks_external = [free_port() for _ in range(4)]
+            socks_external = [free_port() for _ in range(5)]
             custom_template = root / "custom-xhttp.json"
             template = json.loads(
                 (ASSETS / "templates" / "direct-xhttp.json").read_text(encoding="utf-8")
@@ -69,6 +69,7 @@ class TransportTests(TestCase):
                             "path": "generate",
                             "tag": "cdn-test-yandex",
                         },
+                        {"provider": "vk", "edge": "edge-vk.example.org", "path": "generate"},
                     ],
                 }
             )
@@ -90,7 +91,7 @@ class TransportTests(TestCase):
                     "-subj",
                     "/CN=reality.example.org",
                     "-addext",
-                    "subjectAltName=DNS:reality.example.org",
+                    "subjectAltName=DNS:reality.example.org,DNS:target.example.org",
                     "-out",
                     str(cert),
                     "-keyout",
@@ -104,7 +105,15 @@ class TransportTests(TestCase):
                     import http.server
                     import ssl
 
-                    server = http.server.HTTPServer(("0.0.0.0", 18445), http.server.SimpleHTTPRequestHandler)
+                    class EchoHandler(http.server.SimpleHTTPRequestHandler):
+                        def do_POST(self):
+                            data = self.rfile.read(int(self.headers["Content-Length"]))
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+
+                    server = http.server.HTTPServer(("0.0.0.0", 18445), EchoHandler)
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                     context.load_cert_chain("/fixture/fixture.crt", "/fixture/fixture.key")
                     context.set_alpn_protocols(["h2", "http/1.1"])
@@ -177,7 +186,8 @@ class TransportTests(TestCase):
                     for outbound in original["outbounds"]:
                         if outbound["protocol"] == "freedom":
                             outbound.setdefault("settings", {})["finalRules"] = [
-                                {"action": "allow", "ip": ["127.0.0.1"], "port": "443"}
+                                {"action": "allow", "ip": ["127.0.0.1"], "port": "443"},
+                                {"action": "allow", "ip": ["geoip:private"], "port": "18445"},
                             ]
                             break
                     db.execute(
@@ -218,9 +228,7 @@ class TransportTests(TestCase):
                 try:
                     with contextlib.redirect_stdout(io.StringIO()) as out:
                         setup.install(config, port_plan(config))
-                    assert out.getvalue().count("Added inbound") == 4, (
-                        out.getvalue().splitlines()[:4]
-                    )
+                    self.assertEqual(out.getvalue().count("Added inbound"), 5)
                     verify("node.example.org", 443, "/", {200})
                     verify("node.example.org", 443, "/no-such-file", {404})
                     ca = directory / "caddy-data/caddy/pki/authorities/local/root.crt"
@@ -264,10 +272,11 @@ class TransportTests(TestCase):
                     cdn_tags = {
                         item["port"]: item["tag"]
                         for item in inbounds
-                        if item["port"] in (8080, 8081)
+                        if item["port"] in (8080, 8081, 8082)
                     }
                     self.assertEqual(cdn_tags[8080], "in-8080-xhttp-cdn-selectel")
                     self.assertEqual(cdn_tags[8081], "cdn-test-yandex")
+                    self.assertEqual(cdn_tags[8082], "in-8082-xhttp-cdn-vk")
                     client_name = "transports-fixture"
                     exports = {}
                     for inbound in inbounds:
@@ -307,6 +316,12 @@ class TransportTests(TestCase):
                         self.assertEqual(server["users"][0]["id"], client["uuid"])
                         server["address"] = "127.0.0.1"
                         stream = outbound["streamSettings"]
+                        if item["port"] == 8082:
+                            xhttp = stream["xhttpSettings"]["extra"]
+                            self.assertEqual(xhttp["uplinkHTTPMethod"], "GET")
+                            self.assertEqual(xhttp["uplinkDataPlacement"], "body")
+                            self.assertEqual((xhttp["sessionIDPlacement"], xhttp["sessionIDKey"]), ("query", "session"))
+                            self.assertEqual((xhttp["seqPlacement"], xhttp["seqKey"]), ("query", "part"))
                         if stream["security"] == "tls":
                             stream["xhttpSettings"]["host"] = "node.example.org"
                             stream["tlsSettings"]["serverName"] = "node.example.org"
@@ -392,6 +407,21 @@ class TransportTests(TestCase):
                                 assert (
                                     result["available"] and result["status"] == 200
                                 ), result
+                                if inbound["port"] == 8082:
+                                    payload = bytes(range(256)) * 1024
+                                    echoed = subprocess.run(
+                                        [
+                                            "curl", "--disable", "--silent", "--show-error", "--fail",
+                                            "--http1.1", "--max-time", "20", "--cacert", str(cert), "--noproxy", "",
+                                            "--proxy", f"socks5h://127.0.0.1:{port}", "--data-binary", "@-",
+                                            "https://target.example.org:18445/echo",
+                                        ],
+                                        input=payload,
+                                        capture_output=True,
+                                        check=False,
+                                    )
+                                    self.assertEqual(echoed.returncode, 0, echoed.stderr.decode(errors="replace"))
+                                    self.assertEqual(echoed.stdout, payload)
                                 print(
                                     "PASS: authenticated VLESS route for inbound port "
                                     + label
@@ -399,7 +429,7 @@ class TransportTests(TestCase):
                         finally:
                             process.terminate()
                     print(
-                        "PASS: Caddy TLS, origin fallback, node panel API and four inbounds with no clients."
+                        "PASS: Caddy TLS, origin fallback, node panel API and five authenticated inbounds."
                     )
                 finally:
                     subprocess.run(

@@ -101,7 +101,7 @@ class CdnCliTests(TestCase):
             self.assertRaises(SystemExit),
         ):
             cli.main(["cdn", "add", "--install-dir", str(self.root)])
-        self.assertIn("Choose selectel, yandex or timeweb.", self.stderr.getvalue())
+        self.assertIn("Choose selectel, yandex, timeweb or vk.", self.stderr.getvalue())
 
         with (
             patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
@@ -143,13 +143,13 @@ class CdnCliTests(TestCase):
             patch("setup3ui.config.secrets.token_hex", return_value="deadbeef"),
         ):
             cli.main([
-                "cdn", "add", "--provider", "timeweb", "--edge", "tw.example.org",
+                "cdn", "add", "--provider", "vk", "--edge", "vk-edge.example.org",
                 "--non-interactive", "--force-role-conflicts", "--install-dir", str(self.root),
             ])
         applied = apply_fn.call_args.args[2]
         self.assertEqual(applied["cdn"], [{
-            "provider": "timeweb",
-            "edge": "tw.example.org",
+            "provider": "vk",
+            "edge": "vk-edge.example.org",
             "origin": "node.ru1.example.org",
             "port": 8080,
             "path": "/media/hls/deadbeef/index.m3u8",

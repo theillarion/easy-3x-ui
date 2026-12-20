@@ -271,6 +271,7 @@ CDN_PROVIDER_LABELS = {
     "selectel": "Selectel",
     "yandex": "Yandex",
     "timeweb": "Timeweb",
+    "vk": "VK",
 }
 
 

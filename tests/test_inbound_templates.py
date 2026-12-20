@@ -286,6 +286,31 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(yx_xhttp["xmux"]["maxConcurrency"], "4-8")
         self.assertEqual(yx_xhttp["xmux"]["hMaxRequestTimes"], "200-400")
 
+    def test_vk_profile_preserves_transport_settings(self) -> None:
+        backend = {"provider": "vk", "edge": "vk-edge.example.org", "port": 8083, "path": "/media/hls/a/index.m3u8"}
+        inbound = inbounds._cdn(backend, {})
+        stream = inbound["streamSettings"]
+        self.assertEqual(stream["xhttpSettings"], {
+            "path": backend["path"],
+            "mode": "packet-up",
+            "uplinkHTTPMethod": "GET",
+            "uplinkDataPlacement": "body",
+            "sessionIDPlacement": "query",
+            "sessionIDKey": "session",
+            "seqPlacement": "query",
+            "seqKey": "part",
+            "scMaxEachPostBytes": "100000-300000",
+            "scMaxBufferedPosts": 64,
+            "scMinPostsIntervalMs": "20-45",
+            "xPaddingBytes": "550-1450",
+            "xPaddingObfsMode": True,
+            "xPaddingKey": "_t",
+            "xPaddingPlacement": "query",
+            "xPaddingMethod": "tokenish",
+        })
+        proxy, = stream["externalProxy"]
+        self.assertEqual((proxy["dest"], proxy["port"], proxy["forceTls"]), (backend["edge"], 443, "tls"))
+
     def test_cdn_default_remarks_for_transit_non_transit_and_overrides(self) -> None:
         self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")
         self.assertEqual(inbounds.default_cdn_remark("yandex"), "CDN (Yandex)")
@@ -295,13 +320,14 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Timeweb)")
 
         for provider, expected in (
+            ("vk", "🇪🇺 AUTO MOBILE 📱 (VK)"),
             ("selectel", "🇪🇺 AUTO MOBILE 📱 (Selectel)"),
             ("yandex", "🇪🇺 AUTO MOBILE 📱 (Yandex)"),
             ("timeweb", "🇪🇺 AUTO MOBILE 📱 (Timeweb)"),
         ):
             backend = {"provider": provider, "edge": "edge.example.org", "origin": "node.example.org", "port": 8080, "path": "/media/hls/a/index.m3u8"}
             self.assertEqual(inbounds._cdn(backend, {"role": "transit"})["remark"], expected)
-            self.assertEqual(inbounds._cdn(backend, {"role": "exit"})["remark"], f"CDN ({provider.title()})")
+            self.assertEqual(inbounds._cdn(backend, {"role": "exit"})["remark"], expected.replace("🇪🇺 AUTO MOBILE 📱", "CDN"))
             self.assertEqual(inbounds._cdn(backend | {"remark": "Custom"}, {"role": "transit"})["remark"], "Custom")
 
         custom_tpl = self.directory / "custom-timeweb.json"
