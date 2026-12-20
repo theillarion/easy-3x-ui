@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1496" viewBox="0 0 1000 1496" role="img" aria-labelledby="title description" xml:lang="ru">
+  <title id="title">VPN-каскад с двумя транзитными серверами</title>
+  <desc id="description">Клиент подключается к транзиту или напрямую к выходу по IPv4 или IPv6. Балансировщик Xray выбирает выход. От транзита до выхода предпочтительно использовать IPv6. Выход отправляет трафик в интернет по IPv4 по умолчанию. На схеме также показаны CDN и Cloudflare WARP.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="14" markerHeight="14" refX="10" refY="7" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M5 2l5 5-5 5" fill="none" stroke="#828282" stroke-width="1.7"/>
+    </marker>
+    <style>
+      text { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; text-anchor: middle; fill: #ededf0 }
+      .routes { fill: none; stroke: #787878; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; marker-end: url(#arrow) }
+      rect { stroke-width: 1.6 }
+      .panel { fill: #090317; stroke: #a78bfa }
+      .endpoint { fill: #020303; stroke: #94a3b8 }
+      .transit { fill: #020518; stroke: #49a7ff }
+      .cloud { fill: #180400; stroke: #ff9419 }
+      .exit { fill: #010c07; stroke: #19dfae }
+      .labels rect { fill: black; stroke: #48a9ff }
+      .labels text { font-size: 20px; fill: #60afff }
+    </style>
+  </defs>
+  <rect width="1000" height="1496" fill="black"/>
+
+  <!-- Subscription and connections to the two transit servers -->
+  <g class="routes">
+    <path d="M250 114V258" stroke-dasharray="3 4"/>
+    <path d="M147 362V687"/>
+    <path d="M250 362V436Q250 448 262 448H378Q390 448 390 460V512"/>
+    <path d="M316 362V424Q316 436 328 436H661Q673 436 673 448V687"/>
+    <path d="M362 362V384Q362 396 374 396H849Q861 396 861 408V1050"/>
+    <path d="M316 642V659Q316 671 304 671H272Q260 671 260 683V687"/>
+    <path d="M464 642V659Q464 671 476 671H516Q528 671 528 683V687"/>
+  </g>
+  <rect class="panel" x="61" y="12" width="378" height="102" rx="25"/>
+  <text x="250" y="60">🎛️ Центральная панель<tspan x="250" dy="25">Единая подписка</tspan></text>
+  <rect class="endpoint" x="110" y="270" width="280" height="92" rx="25"/>
+  <text x="250" y="324">📱 VPN-клиент</text>
+  <g class="labels">
+    <rect x="179" y="165" width="142" height="42" rx="21"/>
+    <text x="250" y="193">Подписка</text>
+    <rect x="38" y="452" width="218" height="42" rx="21"/>
+    <text x="147" y="480">REALITY · IPv4/IPv6</text>
+    <rect x="335" y="459" width="110" height="42" rx="21"/>
+    <text x="390" y="487">XHTTP</text>
+    <rect x="564" y="452" width="218" height="42" rx="21"/>
+    <text x="673" y="480">REALITY · IPv4/IPv6</text>
+    <rect x="734" y="550" width="254" height="58" rx="24"/>
+    <text x="861" y="574">Прямое подключение<tspan x="861" dy="22">IPv4 / IPv6</tspan></text>
+  </g>
+  <rect class="cloud" x="182" y="524" width="416" height="118" rx="25"/>
+  <text x="390" y="578">☁️  CDN<tspan x="390" dy="29">Selectel · Yandex · Timeweb · VK</tspan></text>
+
+  <!-- The balancer is local to each transit server. -->
+  <g class="routes">
+    <path d="M204 799V818Q204 830 216 830H290Q302 830 302 842V853"/>
+    <path d="M600 799V818Q600 830 588 830H514Q502 830 502 842V853"/>
+    <path d="M280 957V994Q280 1006 268 1006H170Q158 1006 158 1018V1050"/>
+    <path d="M402 957V994Q402 1006 414 1006H488Q500 1006 500 1018V1050"/>
+    <path d="M524 957V976Q524 988 536 988H769Q781 988 781 1000V1050"/>
+  </g>
+  <rect class="transit" x="26" y="699" width="356" height="100" rx="25"/>
+  <text x="204" y="745">🇷🇺 Транзит 1 · Москва<tspan x="204" dy="27">REALITY · XHTTP</tspan></text>
+  <rect class="transit" x="422" y="699" width="356" height="100" rx="25"/>
+  <text x="600" y="745">🇷🇺 Транзит 2 · Петербург<tspan x="600" dy="27">REALITY · XHTTP</tspan></text>
+  <rect class="transit" x="209" y="865" width="386" height="92" rx="25" stroke-dasharray="3 3"/>
+  <text x="402" y="907">⚡ Балансировщик Xray<tspan x="402" dy="27" style="font-size:19px">На каждом транзитном узле</tspan></text>
+  <g class="labels">
+    <rect x="264" y="966" width="276" height="32" rx="16"/>
+    <text x="402" y="989">К выходам · лучше IPv6</text>
+  </g>
+
+  <!-- Each exit can reach the internet directly or through WARP. -->
+  <g class="routes">
+    <path d="M207 1156V1176Q207 1188 219 1188H362Q374 1188 374 1200V1236"/>
+    <path d="M456 1156V1236"/>
+    <path d="M786 1156V1207Q786 1219 774 1219H550Q538 1219 538 1231V1236"/>
+    <path d="M106 1156V1361Q106 1373 118 1373H410Q422 1373 422 1385V1416"/>
+    <path d="M546 1156V1176Q546 1188 558 1188H673Q685 1188 685 1200V1361Q685 1373 673 1373H502Q490 1373 490 1385V1416"/>
+    <path d="M876 1156V1391Q876 1403 864 1403H536Q524 1403 524 1415V1416"/>
+    <path d="M456 1342V1416"/>
+  </g>
+  <rect class="exit" x="14" y="1062" width="288" height="94" rx="25"/>
+  <text x="158" y="1105">🇳🇱 Нидерланды<tspan x="158" dy="26" style="font-size:18px">IPv4 / IPv6</tspan></text>
+  <rect class="exit" x="365" y="1062" width="270" height="94" rx="25"/>
+  <text x="500" y="1105">🇫🇮 Финляндия<tspan x="500" dy="26" style="font-size:18px">IPv4 / IPv6</tspan></text>
+  <rect class="exit" x="698" y="1062" width="254" height="94" rx="25"/>
+  <text x="825" y="1105">🇩🇪 Германия<tspan x="825" dy="26" style="font-size:18px">IPv4 / IPv6</tspan></text>
+  <rect class="cloud" x="292" y="1248" width="328" height="94" rx="25"/>
+  <text x="456" y="1303">☁️  Cloudflare WARP</text>
+  <rect class="endpoint" x="350" y="1428" width="212" height="54" rx="27"/>
+  <text x="456" y="1450">🌍 Интернет<tspan x="456" dy="22" style="font-size:16px">IPv4 по умолчанию</tspan></text>
+</svg>

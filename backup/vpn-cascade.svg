@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="732" viewBox="0 0 960 732" role="img" aria-labelledby="title description" xml:lang="ru">
+  <title id="title">От VPN-клиента до интернета</title>
+  <desc id="description">Клиент получает подписку с центральной панели. Через REALITY или CDN он подключается к Москве или Санкт-Петербургу. На каждом транзитном сервере Xray выбирает выход. Можно подключиться к выходу напрямую или выйти в интернет через Cloudflare WARP.</desc>
+  <defs>
+    <radialGradient id="bg" cy="43%" r="72%">
+      <stop stop-color="#172947"/><stop offset="1" stop-color="#0b1222"/>
+    </radialGradient>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="9" cy="9" r="1" fill="#9ebcf7" opacity=".11"/>
+    </pattern>
+    <linearGradient id="blue" x2="1" y2="1">
+      <stop stop-color="#2979fa"/><stop offset="1" stop-color="#204dc8"/>
+    </linearGradient>
+    <linearGradient id="green" x2="1" y2="1">
+      <stop stop-color="#079970"/><stop offset="1" stop-color="#036853"/>
+    </linearGradient>
+    <linearGradient id="orange" x2="1" y2="1">
+      <stop stop-color="#df600c"/><stop offset="1" stop-color="#b83d0b"/>
+    </linearGradient>
+    <linearGradient id="purple" x2="1" y2="1">
+      <stop stop-color="#8a4df6"/><stop offset="1" stop-color="#6229bb"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" orient="auto" refX="7" refY="4" viewBox="0 0 8 8">
+      <path d="M1 1 7 4 1 7Z" fill="#b9cff1"/>
+    </marker>
+    <g id="server" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round">
+      <rect width="32" height="12" rx="3"/><rect y="17" width="32" height="12" rx="3"/>
+      <path d="M6 6h1m5 0h1m-7 17h1m5 0h1M23 6h3m-3 17h3"/>
+    </g>
+    <path id="cloud" d="M7 25a7 7 0 0 1-1-14 11 11 0 0 1 21-1 7.6 7.6 0 0 1 0 15Z" fill="none" stroke="white" stroke-width="2.4"/>
+    <style>
+      text{font-family:Arial,'Liberation Sans',sans-serif;fill:white;font-weight:700;font-size:21px}
+      .wire{stroke:#b9cff1;stroke-width:2.4;stroke-linejoin:round;fill:none;marker-end:url(#arrow)}
+      .label{font-size:16px;fill:#d0def5;text-anchor:middle;paint-order:stroke;stroke:#101d33;stroke-width:6px;stroke-linejoin:round}
+      .sub{font-size:16px;font-weight:400;fill:#eef5ff}
+      .box{stroke-width:1.6;rx:15px}
+      .end{fill:#303e56;stroke:#8296b5}
+      .transit{fill:url(#blue);stroke:#69abff}
+      .exit{fill:url(#green);stroke:#38d9ae}
+      .cloud{fill:url(#orange);stroke:#ffab64}
+    </style>
+  </defs>
+
+  <rect width="960" height="732" rx="24" fill="url(#bg)"/>
+  <rect width="960" height="732" rx="24" fill="url(#grid)"/>
+
+  <!-- Subscription and client connections -->
+  <path class="wire" stroke-dasharray="5 5" d="M244 61H363"/>
+  <path class="wire" d="M480 94V152"/>
+  <path class="wire" d="M400 94V117Q400 130 387 130H246Q232 130 232 144V220"/>
+  <path class="wire" d="M560 94V117Q560 130 573 130H714Q728 130 728 144V220"/>
+  <path class="wire" d="M596 61H887Q909 61 909 83V510Q909 525 894 525H877"/>
+  <path class="wire" d="M414 207V244Q414 257 401 257H372"/>
+  <path class="wire" d="M546 207V244Q546 257 559 257H588"/>
+  <text class="label" x="304" y="46">Подписка</text>
+  <text class="label" x="520" y="122">XHTTP</text>
+  <text class="label" x="232" y="180">REALITY</text>
+  <text class="label" x="728" y="180">REALITY</text>
+  <text class="label" x="756" y="61">Напрямую</text>
+
+  <rect class="box" x="32" y="28" width="212" height="66" fill="url(#purple)" stroke="#b899ff"/>
+  <g transform="translate(53 48)" stroke="white" stroke-width="2.2" fill="none" stroke-linecap="round">
+    <path d="M0 4h6m8 0h13M0 14h15m8 0h4M0 24h6m8 0h13"/>
+    <circle cx="10" cy="4" r="4"/><circle cx="19" cy="14" r="4"/><circle cx="10" cy="24" r="4"/>
+  </g>
+  <text x="96" y="56" style="font-size:18px">Центральная</text>
+  <text x="96" y="77" class="sub">панель 3x-ui</text>
+  <rect class="box end" x="364" y="28" width="232" height="66"/>
+  <g fill="none" stroke="white" stroke-width="2.4">
+    <rect x="393" y="44" width="21" height="34" rx="4"/><path d="M400 73h7"/>
+  </g>
+  <text x="435" y="68">VPN-клиент</text>
+  <rect class="box cloud" x="392" y="153" width="176" height="54"/>
+  <use href="#cloud" x="426" y="166"/>
+  <text x="481" y="187">CDN</text>
+
+  <!-- Each transit has its own Xray balancer. -->
+  <rect class="box transit" x="93" y="221" width="278" height="74"/>
+  <rect class="box transit" x="589" y="221" width="278" height="74"/>
+  <use href="#server" x="119" y="244"/><use href="#server" x="615" y="244"/>
+  <text x="172" y="254">Москва</text><text x="172" y="277" class="sub">Транзит 01</text>
+  <text x="668" y="254">Санкт-Петербург</text><text x="668" y="277" class="sub">Транзит 02</text>
+  <path class="wire" d="M232 295V359Q232 375 248 375H308"/>
+  <path class="wire" d="M728 295V359Q728 375 712 375H652"/>
+  <rect x="309" y="335" width="342" height="80" rx="40" fill="#1e3261" stroke="#88acff" stroke-width="2.5"/>
+  <g transform="translate(341 357)" stroke="#9ecaff" stroke-width="2.6" stroke-linejoin="round" fill="none">
+    <path d="M18 0v34m0-22H5v22m13-22h13v22M0 29l5 5 5-5m3 0 5 5 5-5m3 0 5 5 5-5"/>
+  </g>
+  <text x="396" y="371">Балансировщик Xray</text>
+  <text x="396" y="394" class="sub">На каждом транзитном узле</text>
+
+  <!-- Exit nodes and internet routes -->
+  <path class="wire" d="M480 415V490"/>
+  <path class="wire" d="M480 451H211Q195 451 195 467V490"/>
+  <path class="wire" d="M480 451H749Q765 451 765 467V490"/>
+  <rect class="box exit" x="84" y="491" width="222" height="68"/>
+  <rect class="box exit" x="369" y="491" width="222" height="68"/>
+  <rect class="box exit" x="654" y="491" width="222" height="68"/>
+  <g transform="translate(109 513)">
+    <path fill="#141820" d="M0 0h36v8H0z"/><path fill="#ff4343" d="M0 8h36v8H0z"/><path fill="#ffd347" d="M0 16h36v8H0z"/>
+  </g>
+  <g transform="translate(389 513)">
+    <path fill="#d63542" d="M0 0h36v8H0z"/><path fill="white" d="M0 8h36v8H0z"/><path fill="#204d9e" d="M0 16h36v8H0z"/>
+  </g>
+  <g transform="translate(675 513)">
+    <rect width="36" height="24" fill="white"/><path d="M0 12h36M13 0v24" stroke="#1351a2" stroke-width="6"/>
+  </g>
+  <text x="163" y="532">Германия</text><text x="439" y="532">Нидерланды</text><text x="727" y="532">Финляндия</text>
+  <path class="wire" d="M195 559V652Q195 673 216 673H358"/>
+  <path class="wire" d="M480 559V638"/>
+  <path class="wire" d="M765 559V583Q765 600 748 600H551Q534 600 534 617V638"/>
+  <path class="wire" d="M765 559V638"/>
+  <path class="wire" d="M637 673H602"/>
+  <rect class="box cloud" x="638" y="639" width="254" height="68"/>
+  <use href="#cloud" x="655" y="659"/>
+  <text x="701" y="680" style="font-size:19px">Cloudflare WARP</text>
+  <rect class="end" x="359" y="639" width="242" height="68" rx="34" stroke-width="1.6"/>
+  <g transform="translate(413 673)" stroke="white" stroke-width="2" fill="none">
+    <circle r="17"/><ellipse rx="7" ry="17"/><path d="M-17 0h34M-14-9h28M-14 9h28"/>
+  </g>
+  <text x="449" y="680">Интернет</text>
+</svg>

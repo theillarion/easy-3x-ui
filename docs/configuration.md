@@ -326,6 +326,8 @@ reality_sni: [www.cloudflare.com, www.microsoft.com]
 
 ## CDN
 
+`easy-3x-ui` настраивает Caddy и Xray. Настройки внешнего CDN приведи в соответствие с профилем провайдера по отдельной инструкции. [Selectel](cdn/selectel.md) · [Yandex Cloud](cdn/yandex.md) · [Timeweb Cloud](cdn/timeweb.md) · [VK Cloud](cdn/vk.md)
+
 `cdn` — список маршрутов XHTTP через CDN. Каждая запись с `- provider:` создаёт один отдельный инбаунд Xray и один маршрут Caddy. Если TCP REALITY и XHTTP REALITY идут напрямую на сервер, укажи `cdn: []` или пропусти поле.
 
 ### Один CDN через Caddy
@@ -334,37 +336,37 @@ reality_sni: [www.cloudflare.com, www.microsoft.com]
 
 ```yaml
 https: caddy
-domain: example.com
+domain: msk.example.com
 cdn:
   - provider: selectel
-    edge: edge.example.com
-    origin: node.example.com
+    edge: edge-selectel.msk.example.com
+    origin: node.msk.example.com
     path: /media/hls/9636f214/index.m3u8
 ```
 
 Как идёт запрос:
 
 ```text
-Клиент → edge.example.com:443 (CDN)
-       → node.example.com:443 (Caddy на твоём VPS)
+Клиент → edge-selectel.msk.example.com:443 (CDN)
+       → node.msk.example.com:443 (Caddy на твоём VPS)
        → 127.0.0.1:8080 (Xray на том же VPS)
 ```
 
-- `provider` — шаблон XHTTP. Для одной записи выбери `selectel`, `yandex` или `timeweb`.
+- `provider` — шаблон XHTTP. Для одной записи выбери `selectel`, `yandex`, `timeweb` или `vk`.
 - `edge` — публичный домен, который ты настроил у CDN-провайдера. Утилита записывает его в настройки инбаунда для клиентской ссылки.
-- `origin` — домен твоего VPS, куда CDN отправляет запросы. У провайдера укажи этот HTTPS-origin и Host `node.example.com`, чтобы Caddy выбрал нужный сайт. Сохрани исходный XHTTP-путь при пересылке. Если пропустить `origin`, запись возьмёт `origin_domain` или, по умолчанию, `node.<domain>`. Для всех CDN-маршрутов Caddy добавляет заголовки против кэширования (`Cache-Control: no-store, no-cache`, `CDN-Cache-Control: no-store`, `X-Accel-Buffering: no`).
+- `origin` — домен твоего VPS, куда CDN отправляет запросы. У провайдера укажи этот HTTPS-origin и Host `node.msk.example.com`, чтобы Caddy выбрал нужный сайт. Сохрани исходный XHTTP-путь при пересылке. Если пропустить `origin`, запись возьмёт `origin_domain` или, по умолчанию, `node.<domain>`. Для всех CDN-маршрутов Caddy добавляет заголовки против кэширования (`Cache-Control: no-store, no-cache`, `CDN-Cache-Control: no-store`, `X-Accel-Buffering: no`).
 - `path` — путь XHTTP, общий для клиента, Caddy и инбаунда. Можно указать свой или написать `generate`. После установки сгенерированный путь будет в рабочем `config.yml`.
 - `port` — внутренний порт Xray. Обычно его можно опустить. Для первой записи утилита берёт `8080`.
 
 ### Несколько CDN
 
-Добавь ещё одну запись с её `provider` и `edge`. При общем `origin` у каждой записи должен быть свой непересекающийся `path`. Если порты опущены, записи по порядку получат `8080`, `8081` и дальше. Например, вторая запись может использовать `edge2.example.com` и `path: generate`. [Пример YAML для двух CDN](../config.example.yml)
+Добавь ещё одну запись с её `provider` и `edge`. При общем `origin` у каждой записи должен быть свой непересекающийся `path`. Если порты опущены, записи по порядку получат `8080`, `8081` и дальше. Например, вторая запись может использовать `edge-yandex.msk.example.com` и `path: generate`. [Пример YAML с несколькими CDN](../config.example.yml)
 
 | Поле             | Режим HTTPS | Формат и значение по умолчанию                                                      | Когда заполнять и что меняется                                                                                                                                                         |
 | ---------------- | ----------- | ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cdn`            | `caddy`     | Список. По умолчанию `[]`.                                                          | Каждый элемент добавляет отдельный XHTTP-бэкенд. В режиме `certbot` поле можно опустить или задать `[]`.                                                                               |
 | `origin_domain`  | `caddy`     | Доменное имя. По умолчанию `node.<domain>`.                                         | Имя origin, которое используют записи без собственного `origin`.                                                                                                                       |
-| `cdn[].provider` | `caddy`     | `selectel`, `yandex` или `timeweb`.                                                | Обязательный выбор шаблона провайдера. `timeweb` использует XHTTP `GET` + `body` (`session`/`part` в query) и требует актуального ядра Xray на клиенте.                                                                  |
+| `cdn[].provider` | `caddy`     | `selectel`, `yandex`, `timeweb` или `vk`.                                                | Обязательный выбор шаблона провайдера. `timeweb` и `vk` используют XHTTP `GET` + `body` (`session`/`part` в query) и требует актуального ядра Xray на клиенте.                                                                  |
 | `cdn[].edge`     | `caddy`     | Доменное имя.                                                                       | Обязательный публичный адрес CDN для клиента.                                                                                                                                          |
 | `cdn[].origin`   | `caddy`     | Доменное имя. По умолчанию `origin_domain`.                                         | Адрес сервера, к которому обращается CDN. Должен отличаться от доменов панели и подписок. Если общего origin нет, укажи его в каждой записи.                                           |
 | `cdn[].port`     | `caddy`     | Целое число. По умолчанию свободный порт от `8080` (`8080`, `8081`, `8082` и далее). | Локальный порт Xray для этого CDN.                                                                                                                                                     |
@@ -376,18 +378,40 @@ cdn:
 
 Установщик настраивает Caddy и Xray на VPS. DNS для доменов и настройки CDN нужно задать отдельно у своих провайдеров.
 
+### VK Cloud CDN
+
+1. В кабинете VK Cloud создай CDN-ресурс. Укажи HTTPS для подключения к источнику, адрес источника `node.msk.example.com` и тот же адрес в пользовательском заголовке Host. Сохрани путь и параметры исходного запроса.
+2. Укажи персональный домен `edge-vk.msk.example.com`. Создай для него CNAME на технический домен ресурса из кабинета VK Cloud. Включи HTTPS для персонального домена и дождись готовности его сертификата. Отключи кеширование CDN, кеширование браузера и GZIP. [Настройка ресурса в кабинете VK Cloud](cdn/vk.md#в-кабинете-vk-cloud)
+3. В мастере выбери `vk` и введи персональный домен. В YAML добавь запись в список `cdn` при `https: caddy`.
+
+```yaml
+cdn:
+  - provider: vk
+    edge: edge-vk.msk.example.com
+    origin: node.msk.example.com
+    path: generate
+```
+
+На действующем узле с Caddy команду можно выполнить из терминала.
+
+```sh
+sudo setup-3x-ui cdn add --provider vk --edge edge-vk.msk.example.com --origin node.msk.example.com --non-interactive
+```
+
+Клиенту нужен Xray-core 26.6 или новее с поддержкой используемых параметров XHTTP. Обнови подписку и проверь загрузку и отправку файла через подключение. Для проверки белых списков повтори передачу с отключённым Wi-Fi через SIM нужного оператора во время ограничения. Запиши оператора, регион, время и результат в обе стороны. [Совместимость параметров XHTTP](adr/0004-cdn-xhttp-omit-default-placements.md)
+
 ### Управление CDN на действующем сервере (`cdn add | list | remove`)
 
 На любой установке с `https: caddy`, кроме `role: panel` (`transit`, `exit`, `none`), добавлять, просматривать и удалять CDN-маршруты можно штатными командами:
 
 ```sh
 sudo setup-3x-ui cdn add
-sudo setup-3x-ui cdn add --provider timeweb --edge tw.example.org --non-interactive
+sudo setup-3x-ui cdn add --provider timeweb --edge edge-timeweb.msk.example.com --origin node.msk.example.com --non-interactive
 sudo setup-3x-ui cdn list [--json]
-sudo setup-3x-ui cdn remove --edge tw.example.org --yes
+sudo setup-3x-ui cdn remove --edge edge-timeweb.msk.example.com --yes
 ```
 
-- `cdn add` в интерактивном режиме спрашивает недостающие `--provider` (`selectel`, `yandex`, `timeweb`), `--edge`, `--origin` (по умолчанию `origin_domain` / `node.<domain>`), `--path` (по умолчанию `generate`) и `--port` (следующий свободный порт от `8080`), добавляет запись в `config.yml`, обновляет `Caddyfile` и инбаунды панели с откатом из бэкапа при ошибке; на `role: transit` новый тег автоматически включается в маршрутизацию **AUTO** (`proxy`) через безопасную блокировку на время проверки.
+- `cdn add` в интерактивном режиме спрашивает недостающие `--provider` (`selectel`, `yandex`, `timeweb`, `vk`), `--edge`, `--origin` (по умолчанию `origin_domain` / `node.<domain>`), `--path` (по умолчанию `generate`) и `--port` (следующий свободный порт от `8080`), добавляет запись в `config.yml`, обновляет `Caddyfile` и инбаунды панели с откатом из бэкапа при ошибке; на `role: transit` новый тег автоматически включается в маршрутизацию **AUTO** (`proxy`) через безопасную блокировку на время проверки.
 - `cdn list [--json]` показывает настроенные CDN-бэкенды, их origin/port/path и итоговые `remark`.
 - `cdn remove` без флагов в терминале предлагает выбрать запись по номеру и запрашивает подтверждение (`--yes` для неинтерактивного удаления, выбор по `--edge` и/или `--port`). Для изменения параметров уже добавленного CDN удали старую запись через `cdn remove` и создай новую через `cdn add`. При последующем `setup-3x-ui node sync` на центральной панели маршруты `externalProxy` у CDN сохраняются.
 
@@ -404,6 +428,7 @@ sudo setup-3x-ui cdn remove --edge tw.example.org --yes
 | `selectel` | XHTTP для Selectel | [selectel.json](../setup3ui/assets/templates/selectel.json) |
 | `yandex` | XHTTP для Yandex | [yandex.json](../setup3ui/assets/templates/yandex.json) |
 | `timeweb` | XHTTP для Timeweb | [timeweb.json](../setup3ui/assets/templates/timeweb.json) |
+| `vk` | XHTTP для VK Cloud CDN | [vk.json](../setup3ui/assets/templates/vk.json) |
 
 Скопируй нужный шаблон на сервер, измени нужные поля и укажи абсолютный путь в YAML. Можно указать только те шаблоны, которые хочешь заменить. При запуске через `curl` файлы по этим путям тоже читаются с сервера, где работает установщик.
 
