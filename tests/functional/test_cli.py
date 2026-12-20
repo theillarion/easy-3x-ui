@@ -498,7 +498,7 @@ class CliTests(TestCase):
             expect("Install with certbot?", "n\n")
             resumed = finish(0)
         self.assertRegex(resumed, r"VK/MAX/OK output\s+Allowed")
-        self.assertRegex(resumed, r"Scanner protection\s+Dry run")
+        self.assertRegex(resumed, r"Scanner protection\s+Enforcing")
         self.assertNotIn("Node overrides YAML path", resumed)
         self.assertFalse(target.exists())
 
