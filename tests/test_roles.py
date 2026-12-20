@@ -339,7 +339,7 @@ class RoleTests(TestCase):
         }
         with (
             patch.dict(os.environ, {"SUDO_USER": "fixture"}, clear=True),
-            patch("builtins.input", side_effect=["panel", "example.org", "ops@example.org", "n", "-"]) as prompt,
+            patch("builtins.input", side_effect=["panel", "example.org", "ops@example.org", "-"]) as prompt,
         ):
             wizard = validate_config(ask_config(preset, choose_sni=False, select_role=True))
         self.assertEqual(wizard, self.config(

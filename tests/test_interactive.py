@@ -8,7 +8,7 @@ from unittest.mock import ANY, patch
 
 from setup3ui.config import validate_config
 from setup3ui.host.reality import Probe, ProbeResult
-from setup3ui.interactive import EXAMPLE, ask_config, ask_reality_sni
+from setup3ui.interactive import EXAMPLE, Questions, _ask_nftguard, ask_config, ask_reality_sni
 from setup3ui.terminal import ScanDisplay, Terminal
 
 
@@ -52,6 +52,49 @@ class InteractiveTests(TestCase):
         self.assertFalse(result["nftguard"]["enabled"])
         self.assertNotIn("dry-run mode", " ".join(call.args[0] for call in prompt.call_args_list))
 
+    def _ask_with_email_reply(self, reply: str, defaults: dict[str, str] | None = None) -> tuple[str, list[str]]:
+        answers = [
+            "", "example.org", "", "", reply, "", "", "fixture", "y", "", "4443", "n", "n", "",
+        ]
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("builtins.input", side_effect=answers) as prompt,
+            patch("setup3ui.interactive.probe", return_value=Probe("www.cloudflare.com", 10)),
+            patch("setup3ui.host.reality._ping", return_value="unavailable"),
+        ):
+            result = validate_config(ask_config(defaults))
+        return result["email"], [call.args[0] for call in prompt.call_args_list]
+
+    def test_acme_email_defaults_to_the_main_domain_and_can_be_replaced(self) -> None:
+        email, prompts = self._ask_with_email_reply("")
+        self.assertEqual(email, "example.org@acme.com")
+        self.assertIn("ACME contact email [example.org@acme.com]: ", prompts)
+        email, _ = self._ask_with_email_reply("ops@example.org")
+        self.assertEqual(email, "ops@example.org")
+
+    def test_acme_email_prefers_an_existing_value_over_the_template(self) -> None:
+        email, prompts = self._ask_with_email_reply("", {"email": "kept@example.org"})
+        self.assertEqual(email, "kept@example.org")
+        self.assertIn("ACME contact email [kept@example.org]: ", prompts)
+
+    def test_nftguard_never_asks_about_dry_run_and_enforces_by_default(self) -> None:
+        with (
+            patch("builtins.input", side_effect=["y", "n", "", ""]) as prompt,
+            redirect_stdout(StringIO()),
+        ):
+            result = _ask_nftguard(Questions(), {})
+        self.assertFalse(result["dry_run"])
+        self.assertNotIn("dry-run", " ".join(call.args[0] for call in prompt.call_args_list))
+
+    def test_nftguard_keeps_an_explicit_dry_run_without_asking(self) -> None:
+        with (
+            patch("builtins.input", side_effect=["y", "n", "", ""]) as prompt,
+            redirect_stdout(StringIO()),
+        ):
+            result = _ask_nftguard(Questions(), {"dry_run": True})
+        self.assertTrue(result["dry_run"])
+        self.assertNotIn("dry-run", " ".join(call.args[0] for call in prompt.call_args_list))
+
     def test_caddy_prompts_use_restore_defaults_and_can_add_two_backends(self) -> None:
         defaults = {
             "https": "caddy",
@@ -81,7 +124,7 @@ class InteractiveTests(TestCase):
             "",
             "",
             "y",
-            "timeweb",
+            "vk",
             "",
             "next.example.org",
             "",
@@ -108,6 +151,7 @@ class InteractiveTests(TestCase):
         self.assertEqual(result["reality_backend_port"], 8444)
         self.assertEqual([entry["port"] for entry in result["cdn"]], [8080, 8081])
         self.assertEqual(result["cdn"][0]["path"], EXAMPLE)
+        self.assertEqual(result["cdn"][1]["provider"], "vk")
         self.assertCountEqual(
             [result["direct_xhttp_path"], result["cdn"][1]["path"]],
             ["/media/hls/01020304/index.m3u8", "/media/hls/05060708/index.m3u8"],
@@ -254,7 +298,7 @@ class InteractiveTests(TestCase):
             self.assertEqual(ask_transit_reality_mode("ru1.example.org"), "external")
         with (
             patch.dict(os.environ, {"SUDO_USER": "fixture"}, clear=True),
-            patch("builtins.input", side_effect=["transit", "ru1.example.org", "ops@example.org", "", "", "-", "-", "", "y", "external"]),
+            patch("builtins.input", side_effect=["transit", "ru1.example.org", "ops@example.org", "", "", "-", "", "y", "external"]),
             patch("setup3ui.interactive.probe", return_value=Probe("www.cloudflare.com", 5)),
             patch("setup3ui.host.reality._ping", return_value="unavailable"),
         ):

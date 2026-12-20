@@ -314,9 +314,8 @@ def _ask_nftguard(
     )
     if not enabled:
         return {"enabled": False}
-    dry_run = known["dry_run"] if "dry_run" in known else questions.yes(
-        "nftguard.dry_run", "Start in dry-run mode", defaults["dry_run"],
-    )
+    # Dry mode is never asked: it can only be enabled explicitly in YAML.
+    dry_run = bool(known["dry_run"] if "dry_run" in known else defaults["dry_run"])
     if not dry_run and "allow_cidrs" not in known and not questions.answered("nftguard.allow_cidrs"):
         questions.show_section()
         print("Allow your management SSH address before enabling the host firewall rules.")
@@ -435,7 +434,7 @@ def ask_config(
         "https": https,
         "domain": domain,
         "email": known["email"] if "email" in known else questions.value(
-            "email", "ACME contact email", defaults.get("email", ""), validate_email,
+            "email", "ACME contact email", defaults.get("email") or f"{domain}@acme.com", validate_email,
         ),
         "panel_port": known["panel_port"] if "panel_port" in known else questions.port(
             "panel_port", "Panel port", defaults.get("panel_port", 2053),

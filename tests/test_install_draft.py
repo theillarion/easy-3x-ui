@@ -138,7 +138,7 @@ class WizardTests(TestCase):
         self.assertFalse(self.path.exists())
 
     def test_resume_nftguard_allowlist(self) -> None:
-        first = ["", str(self.destination), "", *self.defaults[:-1], "", "", "y", "2001:db8::1", "192.0.2.5"]
+        first = ["", str(self.destination), "", *self.defaults[:-1], "", "y", "2001:db8::1", "192.0.2.5"]
         with self.assertRaises(KeyboardInterrupt):
             self.run_wizard([*first, KeyboardInterrupt])
         draft = Draft.load(self.path)
@@ -216,7 +216,7 @@ class WizardTests(TestCase):
         )
         self.run_wizard([
             "", str(self.destination), "exit", "example.org", "test@example.org", "",
-            "y", "192.0.2.8", "-", "e", str(overrides), "n",
+            "192.0.2.8", "-", "e", str(overrides), "n",
         ])
         self.install.assert_not_called()
         draft = Draft.load(self.path)
@@ -234,7 +234,7 @@ class WizardTests(TestCase):
         full_config.write_text(
             f"role: exit\ninstall_dir: {self.destination}\ndocker_user: fixture\n"
             "email: test@example.org\nhttps: certbot\ndomain: new.example.org\n"
-            "nftguard:\n  dry_run: true\n  enable_vk_output: false\n  allow_cidrs: 192.0.2.8\n"
+            "nftguard:\n  dry_run: false\n  enable_vk_output: false\n  allow_cidrs: 192.0.2.8\n"
             "admin_password: fixture-only-password\n",
             encoding="utf-8",
         )
