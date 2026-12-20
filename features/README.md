@@ -42,6 +42,7 @@ features/
 - `F-009` · [Авторизация локальных команд через эфемерный admin-токен 3x-ui](local-admin-token-auth/README.md) · Готово
 - `F-010` · [Единый CLI-интерфейс и аутентификация для `exit`, `node` и `client`](unified-cli-interface/README.md) · Готово
 - `F-011` · [Управление CDN на действующем сервере, CLI-команды `cdn` и поддержка Timeweb](cdn-management/README.md) · Готово
+- `F-012` · [Шапка CLI с версией и контактами](cli-header/README.md) · Идея
 
 ## Как добавить идею
 
