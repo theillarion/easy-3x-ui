@@ -5,6 +5,9 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
+DEFAULT_REALITY_FINGERPRINT = "firefox"
+
+
 def vless_outbound(link: str) -> dict[str, Any]:
     """Convert a VLESS share link to an Xray outbound."""
     try:
@@ -24,7 +27,7 @@ def vless_outbound(link: str) -> dict[str, Any]:
         if not query.get("pbk") or not query.get("sni"):
             raise ValueError("Missing REALITY public key or SNI.")
         stream["realitySettings"] = {
-            "fingerprint": query.get("fp", "chrome"),
+            "fingerprint": query.get("fp", DEFAULT_REALITY_FINGERPRINT),
             "serverName": query["sni"],
             "password": query["pbk"],
             "shortId": query.get("sid", ""),

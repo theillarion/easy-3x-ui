@@ -12,10 +12,20 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from setup3ui.diagnostics import connections
+from setup3ui.panel.vless import vless_outbound
 
 
 class DiagnosticTests(TestCase):
     link = "vless://test-id@example.org:443"
+
+    def test_reality_fingerprint(self) -> None:
+        link = self.link + "?security=reality&pbk=key&sni=example.org"
+        for suffix, expected in (("", "firefox"), ("&fp=", "firefox"), ("&fp=chrome", "chrome")):
+            with self.subTest(suffix=suffix):
+                stream = vless_outbound(link + suffix)["streamSettings"]
+                self.assertEqual(stream["realitySettings"]["fingerprint"], expected)
+        tls = vless_outbound(self.link + "?security=tls")["streamSettings"]
+        self.assertEqual(tls["tlsSettings"]["fingerprint"], "chrome")
 
     def test_subscription_parses_base64_and_deduplicates(self) -> None:
         text = f"{self.link}\n\n{self.link}\nvmess://unsupported\n"

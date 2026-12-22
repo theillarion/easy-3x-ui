@@ -421,6 +421,19 @@ class ReconfigureTests(TestCase):
         with patch.object(reconfigure, "compose", return_value=SimpleNamespace(stdout="no token here")):
             self.assertIsNone(reconfigure._mint_local_admin_token(self.root))
 
+    def test_reality_fingerprint_migration_respects_overrides_and_is_repeatable(self) -> None:
+        for network, template in (("tcp", "reality"), ("xhttp", "direct_xhttp")):
+            for profile, custom, expected in (
+                ("chrome", True, "chrome"), ("safari", False, "safari"), ("", False, "firefox"),
+            ):
+                with self.subTest(network=network, profile=profile, custom=custom):
+                    settings = {"fingerprint": profile}
+                    stream = {"network": network, "security": "reality", "realitySettings": {"settings": settings}}
+                    config = {"inbound_templates": {template: "/custom.json"}} if custom else {}
+                    for _ in range(2):
+                        reconfigure._migrate_reality_fingerprint(stream, config)
+                        self.assertEqual(settings["fingerprint"], expected)
+
     def test_transport_changes_keep_clients_and_reality_keys_when_restarting_xray(self) -> None:
         current = self.current | {
             "reality": True, "direct_xhttp": True, "reality_tag": "tcp-existing",
@@ -437,6 +450,7 @@ class ReconfigureTests(TestCase):
                 "realitySettings": {"privateKey": "fixture-key", "shortIds": ["fixture-short-id"]},
             }
             if network == "raw":
+                stream["realitySettings"]["settings"] = {"fingerprint": "chrome"}
                 stream["externalProxy"] = [{"dest": "old.example.org", "port": 443}]
             else:
                 stream["xhttpSettings"] = {"path": "/old/"}
@@ -445,6 +459,7 @@ class ReconfigureTests(TestCase):
                 "port": 8444 if network == "raw" else 8443,
                 "settings": {"clients": [{"email": "existing-client"}]},
                 "streamSettings": json.dumps(stream) if network == "raw" else stream,
+                "subSortIndex": 7 if network == "xhttp" else 0,
             })
         api = self.login.return_value
         api.call.side_effect = lambda endpoint, *_args, **_kwargs: (
@@ -458,12 +473,15 @@ class ReconfigureTests(TestCase):
         for entry in updates.values():
             self.assertEqual(entry["settings"]["clients"], [{"email": "existing-client"}])
             reality = entry["streamSettings"]["realitySettings"]
+            self.assertEqual(reality["settings"]["fingerprint"], "firefox")
             self.assertEqual(reality["privateKey"], "fixture-key")
             self.assertEqual(reality["shortIds"], ["fixture-short-id"])
             self.assertEqual(reality["target"], "new.example.org:9443")
             self.assertEqual(reality["settings"]["serverName"], "new.example.org")
         self.assertEqual(updates["panel/api/inbounds/update/1"]["streamSettings"]["externalProxy"][0]["dest"], "front.example.org")
         self.assertEqual(updates["panel/api/inbounds/update/2"]["streamSettings"]["xhttpSettings"]["path"], "/new/")
+        self.assertEqual(updates["panel/api/inbounds/update/1"]["subSortIndex"], 10)
+        self.assertEqual(updates["panel/api/inbounds/update/2"]["subSortIndex"], 7)
         api.call.assert_any_call("panel/api/server/restartXrayService", {})
         self.assertEqual(yaml.safe_load(self.config.read_text()), desired)
 
@@ -787,7 +805,7 @@ class ReconfigureTests(TestCase):
             added_calls = [c.args[1] for c in api.call.call_args_list if c.args[0] == "panel/api/inbounds/add"]
             self.assertEqual(len(added_calls), 1)
             self.assertEqual(added_calls[0]["tag"], "in-8080-xhttp-cdn-timeweb")
-            self.assertEqual(added_calls[0]["remark"], "🇪🇺 AUTO MOBILE 📱 (Timeweb)")
+            self.assertEqual(added_calls[0]["remark"], "🇪🇺 AUTO 📱 MOBILE (Timeweb)")
             caddy_text = self.caddyfile.read_text(encoding="utf-8")
             self.assertIn("node.ru1.example.org {", caddy_text)
             self.assertIn('Cache-Control "no-store, no-cache"', caddy_text)

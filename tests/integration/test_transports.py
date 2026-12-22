@@ -14,6 +14,7 @@ from pathlib import Path
 from textwrap import dedent
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -41,7 +42,7 @@ class TransportTests(TestCase):
             directory = root / "install"
             project = root.name
             external = free_port()
-            socks_external = [free_port() for _ in range(5)]
+            socks_external = [free_port() for _ in range(6)]
             custom_template = root / "custom-xhttp.json"
             template = json.loads(
                 (ASSETS / "templates" / "direct-xhttp.json").read_text(encoding="utf-8")
@@ -70,6 +71,7 @@ class TransportTests(TestCase):
                             "tag": "cdn-test-yandex",
                         },
                         {"provider": "vk", "edge": "edge-vk.example.org", "path": "generate"},
+                        {"provider": "beget", "edge": "edge-beget.example.org", "path": "generate"},
                     ],
                 }
             )
@@ -228,7 +230,7 @@ class TransportTests(TestCase):
                 try:
                     with contextlib.redirect_stdout(io.StringIO()) as out:
                         setup.install(config, port_plan(config))
-                    self.assertEqual(out.getvalue().count("Added inbound"), 5)
+                    self.assertEqual(out.getvalue().count("Added inbound"), 6)
                     verify("node.example.org", 443, "/", {200})
                     verify("node.example.org", 443, "/no-such-file", {404})
                     ca = directory / "caddy-data/caddy/pki/authorities/local/root.crt"
@@ -264,6 +266,7 @@ class TransportTests(TestCase):
                         reality = stream["realitySettings"]
                         self.assertEqual(reality["serverNames"], ["reality.example.org"])
                         self.assertEqual(reality["target"], "target.example.org:18445")
+                        self.assertEqual(reality["settings"]["fingerprint"], "firefox")
                         self.assertEqual(reality["settings"]["serverName"], "reality.example.org")
                     self.assertIn(
                         "@reality tls sni reality.example.org",
@@ -272,10 +275,11 @@ class TransportTests(TestCase):
                     cdn_tags = {
                         item["port"]: item["tag"]
                         for item in inbounds
-                        if item["port"] in (8080, 8081, 8082)
+                        if item["port"] in (8080, 8081, 8082, 8083)
                     }
                     self.assertEqual(cdn_tags[8080], "in-8080-xhttp-cdn-selectel")
                     self.assertEqual(cdn_tags[8081], "cdn-test-yandex")
+                    self.assertEqual(cdn_tags[8083], "in-8083-xhttp-cdn-beget")
                     self.assertEqual(cdn_tags[8082], "in-8082-xhttp-cdn-vk")
                     client_name = "transports-fixture"
                     exports = {}
@@ -285,6 +289,13 @@ class TransportTests(TestCase):
                             api, config, client_name, ["all"], export_path=exported, export_tag=inbound["tag"],
                         ).apply(api)
                         exports[inbound["id"]] = json.loads(exported.read_bytes())
+                    links = api.call(f"panel/api/clients/links/{client_name}", sensitive=True)
+                    queries = [parse_qs(urlsplit(link).query) for link in links]
+                    profiles = {
+                        query.get("type", ["tcp"])[0]: query.get("fp")
+                        for query in queries if query.get("security") == ["reality"]
+                    }
+                    self.assertEqual(profiles, {"tcp": ["firefox"], "xhttp": ["firefox"]})
                     client, = api.call("panel/api/clients/list")
                     self.assertEqual(set(client["inboundIds"]), {item["id"] for item in inbounds})
                     api.call("panel/api/server/restartXrayService", {})
@@ -316,12 +327,15 @@ class TransportTests(TestCase):
                         self.assertEqual(server["users"][0]["id"], client["uuid"])
                         server["address"] = "127.0.0.1"
                         stream = outbound["streamSettings"]
-                        if item["port"] == 8082:
+                        if item["port"] in (8082, 8083):
+                            session, seq = ("session", "part") if item["port"] == 8082 else ("sid", "offset")
                             xhttp = stream["xhttpSettings"]["extra"]
                             self.assertEqual(xhttp["uplinkHTTPMethod"], "GET")
                             self.assertEqual(xhttp["uplinkDataPlacement"], "body")
-                            self.assertEqual((xhttp["sessionIDPlacement"], xhttp["sessionIDKey"]), ("query", "session"))
-                            self.assertEqual((xhttp["seqPlacement"], xhttp["seqKey"]), ("query", "part"))
+                            self.assertEqual((xhttp["sessionIDPlacement"], xhttp["sessionIDKey"]), ("query", session))
+                            self.assertEqual((xhttp["seqPlacement"], xhttp["seqKey"]), ("query", seq))
+                        if stream["security"] == "reality":
+                            self.assertEqual(stream["realitySettings"]["fingerprint"], "firefox")
                         if stream["security"] == "tls":
                             stream["xhttpSettings"]["host"] = "node.example.org"
                             stream["tlsSettings"]["serverName"] = "node.example.org"
@@ -407,7 +421,7 @@ class TransportTests(TestCase):
                                 assert (
                                     result["available"] and result["status"] == 200
                                 ), result
-                                if inbound["port"] == 8082:
+                                if inbound["port"] in (8082, 8083):
                                     payload = bytes(range(256)) * 1024
                                     echoed = subprocess.run(
                                         [
@@ -429,7 +443,7 @@ class TransportTests(TestCase):
                         finally:
                             process.terminate()
                     print(
-                        "PASS: Caddy TLS, origin fallback, node panel API and five authenticated inbounds."
+                        "PASS: Caddy TLS, origin fallback, node panel API and six authenticated inbounds."
                     )
                 finally:
                     subprocess.run(

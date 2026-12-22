@@ -16,6 +16,22 @@ from setup3ui.panel.pinned import PinnedExit, resolve_pinned_exits
 
 KEY_COMMAND = 'set -- /app/bin/xray-linux-*; exec "$1" x25519'
 
+SUBSCRIPTION_SORT_INDEX = {
+    "primary": 10,
+    "cdn": 20,
+    "failback": 30,
+    "warp": 40,
+    "pinned": 50,
+    "pinned_failback": 60,
+}
+
+
+def apply_subscription_sort_index(inbound: dict[str, Any], kind: str) -> None:
+    """Set the default subscription order unless the administrator customized it."""
+    if inbound.get("subSortIndex") not in (None, 0, 1):
+        return
+    inbound["subSortIndex"] = SUBSCRIPTION_SORT_INDEX[kind]
+
 
 def default_reality_tag(config: Mapping[str, Any], *, xhttp: bool) -> str:
     """Use the actual listener port and transport."""
@@ -210,42 +226,46 @@ def _pinned_inbounds(
     items: list[tuple[dict[str, Any], str | None]] = []
     target = f"127.0.0.1:{pinned.local_target_port}"
     if pinned.tcp_backend_port is not None and pinned.tcp_tag is not None:
+        inbound = _reality(
+            image,
+            config,
+            xhttp=False,
+            names=[pinned.domain],
+            target=target,
+            port=pinned.tcp_backend_port,
+            address=config["reality_address"],
+            remark=pinned.tcp_remark,
+            tag=pinned.tcp_tag,
+            enable=pinned.tcp_enabled,
+            exclude_from_sub=pinned.tcp_exclude_from_sub,
+            listen="127.0.0.1",
+            proxy_remark=pinned_host_remark(config["reality_address"], pinned.slug),
+        )
+        apply_subscription_sort_index(inbound, "pinned")
         items.append(
             (
-                _reality(
-                    image,
-                    config,
-                    xhttp=False,
-                    names=[pinned.domain],
-                    target=target,
-                    port=pinned.tcp_backend_port,
-                    address=config["reality_address"],
-                    remark=pinned.tcp_remark,
-                    tag=pinned.tcp_tag,
-                    enable=pinned.tcp_enabled,
-                    exclude_from_sub=pinned.tcp_exclude_from_sub,
-                    listen="127.0.0.1",
-                    proxy_remark=pinned_host_remark(config["reality_address"], pinned.slug),
-                ),
+                inbound,
                 pinned.exit_address,
             )
         )
     if pinned.xhttp_backend_port is not None and pinned.xhttp_tag is not None:
+        inbound = _reality(
+            image,
+            config,
+            xhttp=True,
+            names=[pinned.domain],
+            target=target,
+            port=pinned.xhttp_backend_port,
+            remark=pinned.xhttp_remark,
+            tag=pinned.xhttp_tag,
+            enable=pinned.xhttp_enabled,
+            exclude_from_sub=pinned.xhttp_exclude_from_sub,
+            listen="127.0.0.1",
+        )
+        apply_subscription_sort_index(inbound, "pinned_failback")
         items.append(
             (
-                _reality(
-                    image,
-                    config,
-                    xhttp=True,
-                    names=[pinned.domain],
-                    target=target,
-                    port=pinned.xhttp_backend_port,
-                    remark=pinned.xhttp_remark,
-                    tag=pinned.xhttp_tag,
-                    enable=pinned.xhttp_enabled,
-                    exclude_from_sub=pinned.xhttp_exclude_from_sub,
-                    listen="127.0.0.1",
-                ),
+                inbound,
                 pinned.exit_address,
             )
         )
@@ -253,7 +273,7 @@ def _pinned_inbounds(
 
 
 def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
-    return _reality(
+    inbound = _reality(
         image,
         config,
         xhttp=False,
@@ -265,6 +285,8 @@ def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
         tag=config.get("warp_tag", default_warp_tag(config)),
         exclude_from_sub=False,
     )
+    apply_subscription_sort_index(inbound, "warp")
+    return inbound
 
 
 CDN_PROVIDER_LABELS = {
@@ -272,6 +294,7 @@ CDN_PROVIDER_LABELS = {
     "yandex": "Yandex",
     "timeweb": "Timeweb",
     "vk": "VK",
+    "beget": "Beget",
 }
 
 
@@ -279,7 +302,7 @@ def default_cdn_remark(provider: str, *, role: str | None = None) -> str:
     """Return the default inbound remark for a CDN backend."""
     label = CDN_PROVIDER_LABELS.get(provider, provider.title())
     if role == "transit":
-        return f"🇪🇺 AUTO MOBILE 📱 ({label})"
+        return f"🇪🇺 AUTO 📱 MOBILE ({label})"
     return f"CDN ({label})"
 
 
@@ -303,6 +326,7 @@ def build_cdn_inbound(backend: Mapping[str, Any], config: Mapping[str, Any]) -> 
     elif config.get("role") == "transit" and backend["provider"] not in (config.get("inbound_templates") or {}):
         inbound["remark"] = default_cdn_remark(backend["provider"], role="transit")
     proxy["remark"] = cdn_host_remark(backend, config)
+    apply_subscription_sort_index(inbound, "cdn")
     _apply_role_sniffing(inbound, config)
     return inbound
 
@@ -492,7 +516,9 @@ def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> Non
         raise ValueError("Inbound tags must be unique and cannot use the reserved API tag.")
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
-            inbounds.append((_reality(image, config, xhttp=xhttp), None, None))
+            inbound = _reality(image, config, xhttp=xhttp)
+            apply_subscription_sort_index(inbound, "failback" if xhttp else "primary")
+            inbounds.append((inbound, None, None))
     if has_warp_inbound(config):
         inbounds.append((_warp_reality(image, config), None, None))
     for pinned in resolve_pinned_exits(config, strict=True):

@@ -97,7 +97,7 @@ DEFAULT_WARP_BACKEND_PORT = 8445
 DEFAULT_WARP_LOCAL_TARGET_PORT = 9444
 DEFAULT_WARP_REMARK = "🇪🇺 AUTO WARP сервер"
 TRANSIT_FIELDS = {"allow_pending_exits", "outbound_files", "warp_outbound_files"}
-CDN_PROVIDERS = ("selectel", "yandex", "timeweb", "vk")
+CDN_PROVIDERS = ("selectel", "yandex", "timeweb", "vk", "beget")
 INBOUND_TEMPLATES = {"reality", "direct_xhttp", *CDN_PROVIDERS}
 
 

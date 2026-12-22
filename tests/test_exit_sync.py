@@ -60,6 +60,22 @@ class ExitSyncTests(TestCase):
         with self.assertRaisesRegex(ValueError, "HTTPS panel URL"):
             exit_sync.validate_exit_url("http://en3.example.org/")
 
+    def test_exit_fingerprint_for_both_routes(self) -> None:
+        for value, expected in ((None, "firefox"), ("", "firefox"), ("chrome", "chrome")):
+            with self.subTest(value=value):
+                entries = self._sample_inbounds()
+                stream = json.loads(entries[0]["streamSettings"])
+                settings = stream["realitySettings"]["settings"]
+                if value is None:
+                    del settings["fingerprint"]
+                else:
+                    settings["fingerprint"] = value
+                entries[0]["streamSettings"] = json.dumps(stream)
+                _, transit, warp = exit_sync.extract_exit_outbounds(entries, fallback_host="master.en3.example.org")
+                assert warp is not None
+                for outbound in (transit, warp):
+                    self.assertEqual(outbound["streamSettings"]["realitySettings"]["fingerprint"], expected)
+
     def test_extract_write_list_and_resolve_exits(self) -> None:
         slug, transit_ob, warp_ob = exit_sync.extract_exit_outbounds(
             self._sample_inbounds(with_warp=True), fallback_host="master.en3.example.org",
@@ -332,7 +348,7 @@ class ExitSyncTests(TestCase):
                     ],
                     [
                         {"id": 1, "port": 8444, "tag": "in-8444-tcp", "protocol": "vless", "enable": True, "remark": "🇪🇺 AUTO сервер", "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"settings": {}}}},
-                        {"id": 2, "port": 8443, "listen": "", "tag": "in-8443-xhttp", "protocol": "vless", "enable": True, "remark": "🇪🇺 AUTO FAILBACK сервер", "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/"}, "realitySettings": {"settings": {}}}},
+                        {"id": 2, "port": 8446, "listen": "127.0.0.1", "tag": "in-8446-xhttp", "protocol": "vless", "enable": True, "remark": "🇪🇺 AUTO FAILBACK сервер", "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"path": "/"}, "realitySettings": {"settings": {}}}},
                     ],
                 ],
             ),

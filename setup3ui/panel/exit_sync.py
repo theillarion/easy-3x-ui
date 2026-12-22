@@ -23,6 +23,7 @@ from setup3ui.panel.pinned import (
     PINNED_XHTTP_BASE_PORT,
     resolve_pinned_exits,
 )
+from setup3ui.panel.vless import DEFAULT_REALITY_FINGERPRINT
 
 STAGED_EXITS_DIR = Path("/var/lib/setup-3x-ui/staged-exits")
 
@@ -271,7 +272,7 @@ def extract_exit_outbounds(
         if isinstance(short_ids, Sequence) and not isinstance(short_ids, (str, bytes)) and short_ids
         else ""
     )
-    fingerprint = str(reality_settings.get("fingerprint") or "chrome")
+    fingerprint = str(reality_settings.get("fingerprint") or DEFAULT_REALITY_FINGERPRINT)
 
     address = fallback_host[7:] if fallback_host.startswith("master.") else fallback_host
     port = 443

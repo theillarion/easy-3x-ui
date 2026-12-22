@@ -1,0 +1,71 @@
+{
+  "enable": true,
+  "remark": "CDN (Beget)",
+  "listen": "127.0.0.1",
+  "port": 8080,
+  "protocol": "vless",
+  "expiryTime": 0,
+  "total": 0,
+  "settings": {
+    "clients": [],
+    "decryption": "none",
+    "encryption": "none"
+  },
+  "sniffing": {
+    "enabled": true,
+    "destOverride": [
+      "http",
+      "tls",
+      "quic"
+    ]
+  },
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "none",
+    "externalProxy": [
+      {
+        "forceTls": "tls",
+        "dest": "edge.example.org",
+        "port": 443,
+        "remark": "Beget CDN"
+      }
+    ],
+    "xhttpSettings": {
+      "path": "/media/hls/7f42a9c1/segment0.ts",
+      "mode": "packet-up",
+      "xPaddingBytes": "4-10",
+      "xPaddingObfsMode": true,
+      "xPaddingKey": "_token",
+      "xPaddingHeader": "X-Client-Version",
+      "xPaddingPlacement": "query",
+      "xPaddingMethod": "tokenish",
+      "sessionIDPlacement": "query",
+      "sessionIDKey": "sid",
+      "sessionIDTable": "kdleowms............",
+      "sessionIDLength": "16-24",
+      "seqPlacement": "query",
+      "seqKey": "offset",
+      "uplinkDataPlacement": "body",
+      "uplinkDataKey": "",
+      "scMaxEachPostBytes": "131072-262144",
+      "noSSEHeader": false,
+      "scMaxBufferedPosts": 64,
+      "scStreamUpServerSecs": "20-80",
+      "serverMaxHeaderBytes": 0,
+      "uplinkHTTPMethod": "GET",
+      "headers": {},
+      "scMinPostsIntervalMs": "20-40",
+      "uplinkChunkSize": 0,
+      "noGRPCHeader": false,
+      "xmux": {
+        "maxConcurrency": "0",
+        "maxConnections": "4-8",
+        "cMaxReuseTimes": "0",
+        "hMaxRequestTimes": "300-600",
+        "hMaxReusableSecs": "900-1800",
+        "hKeepAlivePeriod": 0
+      },
+      "enableXmux": true
+    }
+  }
+}

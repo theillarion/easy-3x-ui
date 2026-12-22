@@ -62,6 +62,8 @@ class InboundTemplateTests(TestCase):
             with self.subTest(network=network):
                 self.assertEqual(endpoint, "panel/api/inbounds/add")
                 self.assertEqual(inbound["streamSettings"]["network"], network)
+                settings = inbound["streamSettings"]["realitySettings"]["settings"]
+                self.assertEqual(settings["fingerprint"], "firefox")
                 self.assertEqual(
                     inbound["sniffing"],
                     {
@@ -197,6 +199,82 @@ class InboundTemplateTests(TestCase):
         for item in transit_calls:
             self.assertTrue(item["sniffing"]["routeOnly"])
 
+    def test_managed_inbounds_get_stable_subscription_sort_indices(self) -> None:
+        out_a = self.directory / "transit-en1.json"
+        out_a.write_text(
+            json.dumps({
+                "tag": "transit-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "11111111-1111-1111-1111-111111111111"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "en1.example.org"}},
+            }),
+            encoding="utf-8",
+        )
+        warp_out = self.directory / "warp-en1.json"
+        warp_out.write_text(
+            json.dumps({
+                "tag": "warp-en1",
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": "en1.example.org", "port": 443, "users": [{"id": "22222222-2222-2222-2222-222222222222"}]}]},
+                "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "en1.example.org"}},
+            }),
+            encoding="utf-8",
+        )
+        config = validate_config({
+            "role": "transit",
+            "domain": "ru1.example.org",
+            "email": "test@example.org",
+            "https": "caddy",
+            "reality": True,
+            "direct_xhttp": True,
+            "cdn": [{"provider": "yandex", "edge": "edge.example.org"}],
+            "transit": {"outbound_files": [str(out_a)], "warp_outbound_files": [str(warp_out)]},
+            "pinned_exits_enabled": True,
+            "pinned_exits_failback_enabled": True,
+            "pinned_exits": [{"exit": "transit-en1", "enabled": False}],
+        })
+        hosts_by_inbound: dict[int, list[dict[str, object]]] = {}
+
+        def call_panel(endpoint, body=None, **_options):
+            if endpoint == "panel/api/inbounds/add":
+                return {"id": body["port"]}
+            if endpoint.startswith("panel/api/hosts/byInbound/"):
+                return hosts_by_inbound.setdefault(int(endpoint.rsplit("/", 1)[-1]), [])
+            if endpoint == "panel/api/hosts/add":
+                inbound_id = body["inboundIds"][0]
+                hosts_by_inbound.setdefault(inbound_id, []).append(body | {"groupId": f"group-{inbound_id}"})
+            return None
+
+        self.api.call.side_effect = call_panel
+        with redirect_stdout(StringIO()):
+            inbounds.create_inbounds(self.api, config, "fixture")
+        added = {
+            call.args[1]["tag"]: call.args[1]
+            for call in self.api.call.call_args_list
+            if call.args[0] == "panel/api/inbounds/add"
+        }
+        tags = inbounds.configured_inbound_tags(config)
+        self.assertEqual(
+            {tag: added[tag]["subSortIndex"] for tag in tags},
+            dict(zip(tags, (10, 30, 40, 50, 60, 20), strict=True)),
+        )
+
+    def test_subscription_sort_index_keeps_administrator_order(self) -> None:
+        for kind, index in (
+            ("primary", 10), ("cdn", 20), ("failback", 30),
+            ("warp", 40), ("pinned", 50), ("pinned_failback", 60),
+        ):
+            for value in (None, 0, 1):
+                inbound: dict[str, object] = {}
+                if value is not None:
+                    inbound["subSortIndex"] = value
+                with self.subTest(kind=kind, value=value):
+                    inbounds.apply_subscription_sort_index(inbound, kind)
+                    self.assertEqual(inbound["subSortIndex"], index)
+        custom = {"subSortIndex": 7}
+        inbounds.apply_subscription_sort_index(custom, "cdn")
+        self.assertEqual(custom["subSortIndex"], 7)
+
     def test_multiple_backends_from_one_provider_get_distinct_listener_port_tags(
         self,
     ) -> None:
@@ -286,6 +364,25 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(yx_xhttp["xmux"]["maxConcurrency"], "4-8")
         self.assertEqual(yx_xhttp["xmux"]["hMaxRequestTimes"], "200-400")
 
+    def test_beget_profile_preserves_transport_settings(self) -> None:
+        backend = {"provider": "beget", "edge": "b.example.org", "port": 8084, "path": "/media/custom.ts"}
+        inbound = inbounds._cdn(backend, {})
+        self.assertEqual(inbound["remark"], "CDN (Beget)")
+        self.assertEqual(inbound["tag"], "in-8084-xhttp-cdn-beget")
+        stream = inbound["streamSettings"]
+        proxy, = stream["externalProxy"]
+        self.assertEqual((proxy["dest"], proxy["port"], proxy["forceTls"]), (backend["edge"], 443, "tls"))
+        xhttp = stream["xhttpSettings"]
+        self.assertEqual(xhttp["path"], backend["path"])
+        self.assertEqual(xhttp["mode"], "packet-up")
+        self.assertEqual((xhttp["uplinkHTTPMethod"], xhttp["uplinkDataPlacement"]), ("GET", "body"))
+        self.assertEqual((xhttp["sessionIDPlacement"], xhttp["sessionIDKey"]), ("query", "sid"))
+        self.assertEqual((xhttp["seqPlacement"], xhttp["seqKey"]), ("query", "offset"))
+        self.assertEqual((xhttp["xPaddingKey"], xhttp["xPaddingBytes"]), ("_token", "4-10"))
+        self.assertEqual(xhttp["scMaxEachPostBytes"], "131072-262144")
+        self.assertEqual(xhttp["xmux"]["maxConcurrency"], "0")
+        self.assertEqual(xhttp["xmux"]["maxConnections"], "4-8")
+
     def test_vk_profile_preserves_transport_settings(self) -> None:
         backend = {"provider": "vk", "edge": "vk-edge.example.org", "port": 8083, "path": "/media/hls/a/index.m3u8"}
         inbound = inbounds._cdn(backend, {})
@@ -315,19 +412,20 @@ class InboundTemplateTests(TestCase):
         self.assertEqual(inbounds.default_cdn_remark("selectel"), "CDN (Selectel)")
         self.assertEqual(inbounds.default_cdn_remark("yandex"), "CDN (Yandex)")
         self.assertEqual(inbounds.default_cdn_remark("timeweb"), "CDN (Timeweb)")
-        self.assertEqual(inbounds.default_cdn_remark("selectel", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Selectel)")
-        self.assertEqual(inbounds.default_cdn_remark("yandex", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Yandex)")
-        self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO MOBILE 📱 (Timeweb)")
+        self.assertEqual(inbounds.default_cdn_remark("selectel", role="transit"), "🇪🇺 AUTO 📱 MOBILE (Selectel)")
+        self.assertEqual(inbounds.default_cdn_remark("yandex", role="transit"), "🇪🇺 AUTO 📱 MOBILE (Yandex)")
+        self.assertEqual(inbounds.default_cdn_remark("timeweb", role="transit"), "🇪🇺 AUTO 📱 MOBILE (Timeweb)")
 
         for provider, expected in (
-            ("vk", "🇪🇺 AUTO MOBILE 📱 (VK)"),
-            ("selectel", "🇪🇺 AUTO MOBILE 📱 (Selectel)"),
-            ("yandex", "🇪🇺 AUTO MOBILE 📱 (Yandex)"),
-            ("timeweb", "🇪🇺 AUTO MOBILE 📱 (Timeweb)"),
+            ("beget", "🇪🇺 AUTO 📱 MOBILE (Beget)"),
+            ("vk", "🇪🇺 AUTO 📱 MOBILE (VK)"),
+            ("selectel", "🇪🇺 AUTO 📱 MOBILE (Selectel)"),
+            ("yandex", "🇪🇺 AUTO 📱 MOBILE (Yandex)"),
+            ("timeweb", "🇪🇺 AUTO 📱 MOBILE (Timeweb)"),
         ):
             backend = {"provider": provider, "edge": "edge.example.org", "origin": "node.example.org", "port": 8080, "path": "/media/hls/a/index.m3u8"}
             self.assertEqual(inbounds._cdn(backend, {"role": "transit"})["remark"], expected)
-            self.assertEqual(inbounds._cdn(backend, {"role": "exit"})["remark"], expected.replace("🇪🇺 AUTO MOBILE 📱", "CDN"))
+            self.assertEqual(inbounds._cdn(backend, {"role": "exit"})["remark"], expected.replace("🇪🇺 AUTO 📱 MOBILE", "CDN"))
             self.assertEqual(inbounds._cdn(backend | {"remark": "Custom"}, {"role": "transit"})["remark"], "Custom")
 
         custom_tpl = self.directory / "custom-timeweb.json"

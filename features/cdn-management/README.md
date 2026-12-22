@@ -32,7 +32,7 @@
 
 ## Принятые решения
 
-1. **Дефолтный `remark` (`A`):** на `role: transit` используется формат `🇪🇺 AUTO MOBILE 📱 (Selectel)` / `🇪🇺 AUTO MOBILE 📱 (Yandex)` / `🇪🇺 AUTO MOBILE 📱 (Timeweb)` (если не заданы явный `remark` или свой шаблон в `inbound_templates`); в штатных шаблонах `selectel.json`, `yandex.json`, `timeweb.json` и на остальных ролях используется `CDN (Selectel)`, `CDN (Yandex)`, `CDN (Timeweb)`.
+1. **Дефолтный `remark` (`A`):** на `role: transit` используется формат `🇪🇺 AUTO 📱 MOBILE (Selectel)` / `🇪🇺 AUTO 📱 MOBILE (Yandex)` / `🇪🇺 AUTO 📱 MOBILE (Timeweb)` (если не заданы явный `remark` или свой шаблон в `inbound_templates`); в штатных шаблонах `selectel.json`, `yandex.json`, `timeweb.json` и на остальных ролях используется `CDN (Selectel)`, `CDN (Yandex)`, `CDN (Timeweb)`.
 2. **Обновление существующего CDN:** достаточно `setup-3x-ui cdn add` + `setup-3x-ui cdn remove` (пересоздание вместо правки на месте).
 3. **Допустимые роли для `setup-3x-ui cdn`:** разрешено на всех ролях с `https: caddy`, кроме `role: panel` (`transit`, `exit`, `none`).
 

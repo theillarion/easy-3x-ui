@@ -192,7 +192,11 @@ class RoleApplyTest(TestCase):
                 return [{
                     "id": 1, "tag": inbound_tag, "enable": True, "port": 8444,
                     "protocol": "vless", "remark": config["reality_remark"],
-                    "streamSettings": {"network": "tcp", "security": "reality"},
+                    "subSortIndex": 10,
+                    "streamSettings": {
+                        "network": "tcp", "security": "reality",
+                        "realitySettings": {"settings": {"fingerprint": "firefox"}},
+                    },
                     "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
                 }]
             if endpoint == "panel/api/hosts/byInbound/1":

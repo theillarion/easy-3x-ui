@@ -21,6 +21,8 @@ issues/
 │   └── README.md
 ├── outbounds-permission-denied/
 │   └── README.md
+├── reality-chrome-fingerprint-tspu/
+│   └── README.md
 ├── role-drift-redacted-before-aliases/
 │   └── README.md
 ├── subscription-config-order/
@@ -40,8 +42,9 @@ issues/
 - `I-007` · [Конфликт ролевых правил скрыт за `[redacted]` и срабатывает до переименования `aliases`](role-drift-redacted-before-aliases/README.md) · Открыто
 - `I-008` · [Caddy возвращает `HTTP 431` на XHTTP-выгрузке через Yandex CDN (заголовок `X-Cache-Data` > 17 КБ)](caddy-header-limit-431-yandex-upload/README.md) · Решено
 - `I-009` · [В Host remark для CDN подставляется префикс edge-домена (`edge-yandex`) вместо метки узла (`ru1` / `ru2`)](cdn-host-remark-uses-edge-prefix/README.md) · Решено
-- `I-010` · [Нужен заданный порядок конфигов подписки в клиентском приложении](subscription-config-order/README.md) · Открыто
+- `I-010` · [Нужен заданный порядок конфигов подписки в клиентском приложении](subscription-config-order/README.md) · Решено
 - `I-011` · [При установке выключать Dry Mode по умолчанию и предлагать email для ACME по домену](installer-defaults/README.md) · Решено
+- `I-013` · [Проверить, фильтрует ли ТСПУ REALITY-отпечаток `chrome` и нужен ли переход на `firefox`](reality-chrome-fingerprint-tspu/README.md) · Закрыто
 
 ## Как добавить проблему
 

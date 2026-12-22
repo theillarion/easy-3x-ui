@@ -71,7 +71,7 @@ class CdnCliTests(TestCase):
         )
         self.assertEqual(allocate_cdn_port(two_cdns), 8082)
         items = list_cdns(two_cdns)
-        self.assertEqual([item["remark"] for item in items], ["🇪🇺 AUTO MOBILE 📱 (Selectel)", "🇪🇺 AUTO MOBILE 📱 (Yandex)"])
+        self.assertEqual([item["remark"] for item in items], ["🇪🇺 AUTO 📱 MOBILE (Selectel)", "🇪🇺 AUTO 📱 MOBILE (Yandex)"])
 
         with self.assertRaisesRegex(ValueError, "Specify --edge or --port"):
             resolve_cdn_target(two_cdns)
@@ -101,7 +101,7 @@ class CdnCliTests(TestCase):
             self.assertRaises(SystemExit),
         ):
             cli.main(["cdn", "add", "--install-dir", str(self.root)])
-        self.assertIn("Choose selectel, yandex, timeweb or vk.", self.stderr.getvalue())
+        self.assertIn("Choose selectel, yandex, timeweb, vk or beget.", self.stderr.getvalue())
 
         with (
             patch("setup3ui.cli.sys.stdin.isatty", return_value=True),
@@ -127,7 +127,7 @@ class CdnCliTests(TestCase):
         )
         self.config_path.write_text(yaml.safe_dump(with_cdn), encoding="utf-8")
         cli.main(["cdn", "list", "--install-dir", str(self.root)])
-        self.assertIn("timeweb | tw.example.org -> node.ru1.example.org:8080/media/hls/a1/index.m3u8 | 🇪🇺 AUTO MOBILE 📱 (Timeweb)", self.stdout.getvalue())
+        self.assertIn("timeweb | tw.example.org -> node.ru1.example.org:8080/media/hls/a1/index.m3u8 | 🇪🇺 AUTO 📱 MOBILE (Timeweb)", self.stdout.getvalue())
 
         self.stdout.seek(0)
         self.stdout.truncate(0)
@@ -135,6 +135,17 @@ class CdnCliTests(TestCase):
         parsed = json.loads(self.stdout.getvalue())
         self.assertEqual(parsed[0]["provider"], "timeweb")
         self.assertEqual(parsed[0]["tag"], "in-8080-xhttp-cdn-timeweb")
+
+    def test_cli_add_beget(self) -> None:
+        with patch("setup3ui.deploy.reconfigure.apply_config") as apply_fn:
+            cli.main([
+                "cdn", "add", "--provider", "beget", "--edge", "edge-beget.msk.example.com",
+                "--origin", "node.msk.example.com", "--path", "/media/hls/7f42a9c1/segment0.ts",
+                "--non-interactive", "--install-dir", str(self.root),
+            ])
+        backend, = apply_fn.call_args.args[2]["cdn"]
+        self.assertEqual(backend["provider"], "beget")
+        self.assertEqual(backend["path"], "/media/hls/7f42a9c1/segment0.ts")
 
     def test_cli_cdn_add_non_interactive_and_interactive(self) -> None:
         with (

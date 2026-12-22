@@ -364,7 +364,7 @@ class CdnRuntimeIntegrationTests(TestCase):
             cli.main(["cdn", "list", "--install-dir", str(transit_dir), "--json"])
         listed = json.loads(list_out.getvalue())
         self.assertEqual([item["port"] for item in listed], [8080, 8081])
-        self.assertEqual([item["remark"] for item in listed], ["🇪🇺 AUTO MOBILE 📱 (VK)", "🇪🇺 AUTO MOBILE 📱 (Selectel)"])
+        self.assertEqual([item["remark"] for item in listed], ["🇪🇺 AUTO 📱 MOBILE (VK)", "🇪🇺 AUTO 📱 MOBILE (Selectel)"])
 
         # 4. Verify live Caddy anti-cache headers on CDN path and clean decoy site at root.
         _, cdn_headers = _https_get_local(origin_host, 443, "/media/hls/vk01/index.m3u8", cafile=pebble_ca)

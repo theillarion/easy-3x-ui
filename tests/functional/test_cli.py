@@ -89,7 +89,10 @@ class CliTests(TestCase):
         self.config.write_text(yaml.safe_dump({
             "role": "transit", "domain": "ru1.example.org", "email": "ops@example.org",
             "transit": {"allow_pending_exits": True},
-            "cdn": [{"provider": "vk", "edge": "vk-edge.example.org", "path": "/media/vk-fixture"}],
+            "cdn": [
+                {"provider": "vk", "edge": "vk-edge.example.org", "path": "/media/vk-fixture"},
+                {"provider": "beget", "edge": "b.example.org", "path": "/media/segment0.ts"},
+            ],
         }), encoding="utf-8")
         validated = self.run_cli(ROOT / "setup-3x-ui", "validate")
         self.assertEqual(validated.returncode, 0, validated.stderr)
@@ -99,6 +102,8 @@ class CliTests(TestCase):
         self.assertIn("https://ru1.example.org:9443 {", caddy.stdout)
         self.assertIn("@reality tls sni ru1.example.org", caddy.stdout)
         self.assertIn("/media/vk-fixture", caddy.stdout)
+        self.assertIn("/media/segment0.ts", caddy.stdout)
+        self.assertIn("127.0.0.1:8081", caddy.stdout)
         self.assertIn("127.0.0.1:8080", caddy.stdout)
 
     def test_role_render_is_read_only_and_masks_exit_credentials(self) -> None:

@@ -7,8 +7,8 @@
 ## Симптомы
 
 - При добавлении CDN-инбаундов на два и более транзитных узла (например, `ru1.example.org` с edge-доменом `edge-yandex.ru1.example.org` и `ru2.example.org` с `edge-yandex.ru2.example.org`) в подписках клиента оба маршрута выводятся с одинаковым суффиксом `[edge-yandex]`:
-  - `🇪🇺 AUTO MOBILE 📱 (Yandex) [edge-yandex]`
-  - `🇪🇺 AUTO MOBILE 📱 (Yandex) [edge-yandex]`
+  - `🇪🇺 AUTO 📱 MOBILE (Yandex) [edge-yandex]`
+  - `🇪🇺 AUTO 📱 MOBILE (Yandex) [edge-yandex]`
 - Аналогично для Selectel (`edge-selectel.ru2.example.org`) в `[]` подставляется `[edge-selectel]`. Из-за этого невозможно отличить транзитные узлы друг от друга, а провайдер уже указан в названии инбаунда.
 
 ## Причина

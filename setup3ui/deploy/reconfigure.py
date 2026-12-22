@@ -34,9 +34,9 @@ from setup3ui.panel.clients import (
 )
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _pinned_inbounds, _warp_reality, add_inbound, build_cdn_inbound, cdn_host_remark, default_reality_tag,
-    default_warp_tag, disabled_configured_inbound_tags, host_remark, inbound_remark, pinned_host_remark,
-    prepare_host, write_host,
+    _pinned_inbounds, _warp_reality, add_inbound, apply_subscription_sort_index, build_cdn_inbound,
+    cdn_host_remark, default_reality_tag, default_warp_tag, disabled_configured_inbound_tags, host_remark,
+    inbound_remark, pinned_host_remark, prepare_host, write_host,
 )
 from setup3ui.panel.managed_inbounds import listener, panel_host_changes, read_inbounds, retag_template
 from setup3ui.panel.nodes import apply_nodes, prepare_nodes
@@ -45,6 +45,7 @@ from setup3ui.panel.restore import settings
 from setup3ui.panel.role_state import read_role_state, retag_role_state, write_role_state
 from setup3ui.panel.roles import load_role_inputs, with_transit_block
 from setup3ui.panel.tls import configure_panel_tls
+from setup3ui.panel.vless import DEFAULT_REALITY_FINGERPRINT
 
 REALITY_SNI_KEYS = {"reality_sni_mode", "reality_sni", "reality_target", "reality_local_target_port"}
 TRANSPORT_KEYS = REALITY_SNI_KEYS | {"direct_xhttp_path", "reality_address"}
@@ -105,6 +106,18 @@ def _login(directory: Path, config: Mapping[str, Any], auth: Mapping[str, Any], 
         code = getpass.getpass("Current 2FA code: ")
     api.login(username, password, code)
     return api
+
+
+def _migrate_reality_fingerprint(stream: dict[str, Any], config: Mapping[str, Any]) -> None:
+    """Replace the old built-in profile only on managed REALITY listeners."""
+    if stream.get("security") != "reality":
+        return
+    template = "direct_xhttp" if stream["network"] == "xhttp" else "reality"
+    if template in config.get("inbound_templates", {}):
+        return
+    settings = stream["realitySettings"].setdefault("settings", {})
+    if settings.get("fingerprint") in (None, "", "chrome"):
+        settings["fingerprint"] = DEFAULT_REALITY_FINGERPRINT
 
 
 def _edit_reality(inbound: dict[str, Any], desired: Mapping[str, Any], *, is_xhttp: bool) -> None:
@@ -326,6 +339,7 @@ def apply_config(
         occupied = {item.get("tag") for item in inbounds}
 
         def plan_inbound(inbound: dict[str, Any], previous: dict[str, Any], tag: str) -> None:
+            _migrate_reality_fingerprint(inbound["streamSettings"], desired)
             old_tag = previous["tag"]
             observed_tags.append(old_tag)
             if tag in {"", "api"} or tag != old_tag and tag in occupied | set(aliases.values()):
@@ -348,6 +362,7 @@ def apply_config(
             )
             previous = listener(inbounds, current_port, "xhttp" if xhttp else "tcp", "reality")
             inbound = deepcopy(previous)
+            apply_subscription_sort_index(inbound, "failback" if xhttp else "primary")
             transport_keys = TRANSPORT_KEYS - ({"reality_address"} if xhttp else {"direct_xhttp_path"})
             if changed & transport_keys:
                 _edit_reality(inbound, desired, is_xhttp=xhttp)
@@ -384,6 +399,7 @@ def apply_config(
         if has_warp_inbound(current) and not removed_warp_inbound:
             previous = listener(inbounds, current["warp_backend_port"], "tcp", "reality")
             inbound = deepcopy(previous)
+            apply_subscription_sort_index(inbound, "warp")
             stream = inbound["streamSettings"]
             reality = stream["realitySettings"]
             reality.update(
@@ -412,6 +428,7 @@ def apply_config(
             if item.tcp_backend_port is not None and prev_pinned.tcp_backend_port is not None and item.tcp_tag is not None:
                 previous = listener(inbounds, prev_pinned.tcp_backend_port, "tcp", "reality")
                 inbound = deepcopy(previous)
+                apply_subscription_sort_index(inbound, "pinned")
                 stream = inbound["streamSettings"]
                 reality = stream["realitySettings"]
                 reality.update(
@@ -437,6 +454,7 @@ def apply_config(
             if item.xhttp_backend_port is not None and prev_pinned.xhttp_backend_port is not None and item.xhttp_tag is not None:
                 previous = listener(inbounds, prev_pinned.xhttp_backend_port, "xhttp", "reality")
                 inbound = deepcopy(previous)
+                apply_subscription_sort_index(inbound, "pinned_failback")
                 stream = inbound["streamSettings"]
                 reality = stream["realitySettings"]
                 reality.update(
@@ -502,6 +520,7 @@ def apply_config(
             backend = next_cdns[port]
             previous = listener(inbounds, port, "xhttp", "none")
             inbound = deepcopy(previous)
+            apply_subscription_sort_index(inbound, "cdn")
             template = build_cdn_inbound(backend, desired)
             expected_host_remark = cdn_host_remark(backend, desired)
             current_proxies = inbound["streamSettings"].get("externalProxy")
