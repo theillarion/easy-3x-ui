@@ -84,7 +84,7 @@ class ClientTests(TestCase):
             plan.apply(self.api)
             outbound = json.loads(path.read_text())
             self.assertEqual(outbound["tag"], "fixture")
-            self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["id"], self.client_id)
+            self.assertEqual(outbound["settings"]["id"], self.client_id)
             self.assertEqual(outbound["streamSettings"]["realitySettings"]["password"], "public-key")
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             plan = prepare_client(self.api, CONFIG, "fixture", [TCP["tag"]], export_path=path)

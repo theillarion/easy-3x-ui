@@ -29,7 +29,12 @@ XRAY_UPDATE = "panel/api/xray/update"
 SETTING_READ = "panel/api/setting/all"
 SETTING_UPDATE = "panel/api/setting/update"
 XRAY_RESTART = "panel/api/server/restartXrayService"
+GEOFILE_UPDATE = "panel/api/server/updateGeofile"
 DEFAULT_TEST_URL = "https://www.google.com/generate_204"
+DOWNLOADABLE_GEOFILES = frozenset({
+    "geoip.dat", "geosite.dat", "geoip_RU.dat", "geosite_RU.dat", "geoip_IR.dat", "geosite_IR.dat",
+})
+_EXT_GEOFILE_RE = re.compile(r"^!?ext:([^:]+):")
 
 
 @dataclass
@@ -162,26 +167,56 @@ def _persisted_setting(desired: object) -> str:
     return str(desired)
 
 
-def check_xray(directory: Path, template: Mapping[str, Any]) -> None:
+def _referenced_geofiles(template: Mapping[str, Any]) -> list[str]:
+    """Return known downloadable geo database filenames referenced in the template."""
+    found: set[str] = set()
+
+    def scan(value: object) -> None:
+        if isinstance(value, str):
+            match = _EXT_GEOFILE_RE.match(value)
+            if match and match.group(1) in DOWNLOADABLE_GEOFILES:
+                found.add(match.group(1))
+        elif isinstance(value, Mapping):
+            for item in value.values():
+                scan(item)
+        elif isinstance(value, list):
+            for item in value:
+                scan(item)
+
+    scan(template)
+    return sorted(found)
+
+
+def check_xray(directory: Path, template: Mapping[str, Any], *, api: PanelAPI | None = None) -> None:
     """Validate the proposed template with the panel's actual Xray and geodata."""
+    geofiles = _referenced_geofiles(template)
+    checks = " && ".join(f"test -f /app/bin/{name}" for name in geofiles)
+    prefix = f"{checks} || exit 68; " if checks else ""
     script = (
-        "test -f /app/bin/geosite_RU.dat && test -f /app/bin/geoip_RU.dat || exit 68; "
+        f"{prefix}"
         "set -- /app/bin/xray-linux-*; test \"$#\" = 1 && test -x \"$1\" || exit 69; "
         "export XRAY_LOCATION_ASSET=/app/bin; exec \"$1\" run -test -config stdin:"
     )
-    try:
-        compose(
-            directory, "exec", "-T", "panel", "/bin/sh", "-ec", script,
-            input_text=json.dumps(template, ensure_ascii=False), capture=True, timeout=30,
-        )
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode == 68:
-            raise ValueError("Missing 3x-ui RU geodata. Run x-ui update-all-geofiles.") from None
-        if exc.returncode == 69:
-            raise ValueError("Could not find the Xray binary in the running panel.") from None
-        raise ValueError("Xray rejected the proposed template. Check its rules, outbounds and geodata categories.") from None
-    except subprocess.TimeoutExpired:
-        raise ValueError("Timed out while validating the Xray template.") from None
+    payload = json.dumps(template, ensure_ascii=False)
+    for attempt in range(2):
+        try:
+            compose(
+                directory, "exec", "-T", "panel", "/bin/sh", "-ec", script,
+                input_text=payload, capture=True, timeout=30,
+            )
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 68:
+                if attempt == 0 and api is not None and geofiles:
+                    for name in geofiles:
+                        api.call(f"{GEOFILE_UPDATE}/{name}", {}, write=True, timeout=180.0)
+                    continue
+                raise ValueError("Missing 3x-ui RU geodata. Run x-ui update-all-geofiles.") from None
+            if exc.returncode == 69:
+                raise ValueError("Could not find the Xray binary in the running panel.") from None
+            raise ValueError("Xray rejected the proposed template. Check its rules, outbounds and geodata categories.") from None
+        except subprocess.TimeoutExpired:
+            raise ValueError("Timed out while validating the Xray template.") from None
 
 
 XRAY_RUNTIME_TIMEOUT = 12.0
@@ -276,9 +311,11 @@ def _runtime_matches(
     return True
 
 
-def verify_running_xray(directory: Path, template: Mapping[str, Any], *, role: str) -> None:
+def verify_running_xray(
+    directory: Path, template: Mapping[str, Any], *, role: str, timeout: float = XRAY_RUNTIME_TIMEOUT,
+) -> None:
     """Confirm both the launched config and routing rules reported by the running core."""
-    deadline = time.monotonic() + XRAY_RUNTIME_TIMEOUT
+    deadline = time.monotonic() + timeout
     while True:
         try:
             raw = compose(
@@ -327,11 +364,11 @@ def verify_running_inbounds(directory: Path, expected: set[str], retired: set[st
         time.sleep(0.5)
 
 
-def verify_restored_xray(directory: Path, role: str) -> None:
+def verify_restored_xray(directory: Path, role: str, *, timeout: float = XRAY_RUNTIME_TIMEOUT) -> None:
     """Verify the restored persisted template against Xray without logging in to the panel."""
     template, _ = _local_template(settings(directory / "db" / "x-ui.db"))
     # A snapshot may intentionally contain the pre-role outbound order.
-    verify_running_xray(directory, template, role="transit" if role == "transit" else "none")
+    verify_running_xray(directory, template, role="transit" if role == "transit" else "none", timeout=timeout)
 
 
 def prepare_role(
@@ -377,7 +414,7 @@ def prepare_role(
         plan = replace(plan, template=revise_xray_template(template, plan.template))
     prepared = RoleUpdate(plan, template, all_settings, url, previous)
     if prepared.changes_xray:
-        check_xray(directory, plan.template)
+        check_xray(directory, plan.template, api=api)
     return prepared
 
 

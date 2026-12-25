@@ -192,7 +192,7 @@ class RoleApplyTest(TestCase):
                 return [{
                     "id": 1, "tag": inbound_tag, "enable": True, "port": 8444,
                     "protocol": "vless", "remark": config["reality_remark"],
-                    "subSortIndex": 10,
+                    "subSortIndex": 100_000_000,
                     "streamSettings": {
                         "network": "tcp", "security": "reality",
                         "realitySettings": {"settings": {"fingerprint": "firefox"}},
@@ -588,6 +588,49 @@ class RoleApplyTest(TestCase):
             with self.assertRaisesRegex(ValueError, "from exit to panel"):
                 reconfigure.apply_config(self.directory, config, config | {"role": "panel"}, {}, interactive=False)
         backup.assert_not_called()
+
+    def test_check_xray_downloads_missing_geofiles_once_via_api(self) -> None:
+        template = {
+            "routing": {
+                "rules": [
+                    {"type": "field", "ip": ["ext:geoip_RU.dat:yandex"], "outboundTag": "blocked"},
+                    {"type": "field", "domain": ["!ext:geosite_RU.dat:ru-available-only-inside"], "outboundTag": "direct"},
+                ]
+            }
+        }
+        api_calls: list[tuple[str, dict[str, object], float | None]] = []
+
+        class GeoAPI:
+            def call(self, endpoint, body=None, **kwargs):
+                api_calls.append((endpoint, body, kwargs.get("timeout")))
+                return None
+
+        self.validator.side_effect = [
+            subprocess.CalledProcessError(68, "docker"),
+            CompletedProcess([], 0, ""),
+        ]
+        role_apply.check_xray(self.directory, template, api=GeoAPI())  # type: ignore[arg-type]
+        self.assertEqual(
+            api_calls,
+            [
+                ("panel/api/server/updateGeofile/geoip_RU.dat", {}, 180.0),
+                ("panel/api/server/updateGeofile/geosite_RU.dat", {}, 180.0),
+            ],
+        )
+        self.validator.side_effect = subprocess.CalledProcessError(68, "docker")
+        with self.assertRaisesRegex(ValueError, "Run x-ui update-all-geofiles"):
+            role_apply.check_xray(self.directory, template, api=GeoAPI())  # type: ignore[arg-type]
+
+        # Templates without downloadable geofile references skip the RU geodata pre-check.
+        self.validator.reset_mock()
+        self.validator.side_effect = None
+        self.validator.return_value = CompletedProcess([], 0, "")
+        api_calls.clear()
+        role_apply.check_xray(self.directory, {"routing": {"rules": []}}, api=GeoAPI())  # type: ignore[arg-type]
+        self.assertEqual(api_calls, [])
+        script = self.validator.call_args.args[-1]
+        self.assertNotIn("test -f /app/bin/", script)
+        self.assertNotIn("exit 68", script)
 
     def test_live_preview_is_read_only_and_legacy_api_read_does_not_heal(self) -> None:
         config = self.config("exit", routing_file=self.custom_route("new.example.org"))

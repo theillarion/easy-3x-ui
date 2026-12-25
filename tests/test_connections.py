@@ -82,9 +82,46 @@ class DiagnosticTests(TestCase):
                 for name, value in expected.items():
                     self.assertEqual(result["streamSettings"][field][name], value)
         with_flow = connections._outbound(f"{self.link}?flow=xtls-rprx-vision")
-        self.assertEqual(
-            with_flow["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision"
-        )
+        self.assertEqual(with_flow["settings"]["flow"], "xtls-rprx-vision")
+        self.assertEqual(with_flow["settings"]["address"], "example.org")
+        self.assertEqual(with_flow["settings"]["port"], 443)
+        self.assertNotIn("vnext", with_flow["settings"])
+
+    def test_normalize_outbound_flattens_legacy_servers_and_mux(self) -> None:
+        from setup3ui.panel.vless import normalize_outbound
+
+        legacy_vless = {
+            "tag": "transit-en1",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "en1.example.org",
+                    "port": 443,
+                    "users": [{"id": "fixture-id", "encryption": "none", "flow": "xtls-rprx-vision"}],
+                }]
+            },
+            "mux": {"enabled": True, "concurrency": 0, "xudpConcurrency": 4, "xudpProxyUDP443": "reject"},
+        }
+        flat = normalize_outbound(legacy_vless)
+        self.assertEqual(flat["settings"], {
+            "address": "en1.example.org",
+            "port": 443,
+            "id": "fixture-id",
+            "encryption": "none",
+            "flow": "xtls-rprx-vision",
+            "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 4, "xudpProxyUDP443": "reject"},
+        })
+        self.assertNotIn("mux", flat)
+        self.assertEqual(normalize_outbound(flat), flat)
+
+        legacy_ss = {
+            "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "ss.example.org", "port": 8388, "password": "pw", "method": "aes-128-gcm"}]},
+            "mux": {"enabled": True, "concurrency": 4},
+        }
+        flat_ss = normalize_outbound(legacy_ss)
+        self.assertEqual(flat_ss["settings"], {"address": "ss.example.org", "port": 8388, "password": "pw", "method": "aes-128-gcm"})
+        self.assertNotIn("mux", flat_ss)
 
     def test_invalid_transport_links(self) -> None:
         for link, error in (

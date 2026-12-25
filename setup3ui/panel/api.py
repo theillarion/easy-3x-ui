@@ -14,12 +14,13 @@ class PanelResponseUnavailable(ValueError):
 
 
 class _LoopbackHTTPS(http.client.HTTPSConnection):
-    def __init__(self, domain: str, port: int) -> None:
+    def __init__(self, domain: str, port: int, *, timeout: float = 10.0) -> None:
         self.tls_context = ssl.create_default_context()
-        super().__init__(domain, port, context=self.tls_context, timeout=10)
+        self.request_timeout = timeout
+        super().__init__(domain, port, context=self.tls_context, timeout=timeout)
 
     def connect(self) -> None:
-        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=self.request_timeout)
         try:
             self.sock = self.tls_context.wrap_socket(self.sock, server_hostname=self.host)
         except OSError:
@@ -29,6 +30,8 @@ class _LoopbackHTTPS(http.client.HTTPSConnection):
 
 class PanelAPI:
     def __init__(self, domain: str, port: int, path: str) -> None:
+        self.domain = domain
+        self.port = port
         self.connection = _LoopbackHTTPS(domain, port)
         self.path = path
         self.cookies: SimpleCookie = SimpleCookie()
@@ -36,7 +39,7 @@ class PanelAPI:
 
     def call(
         self, endpoint: str, body: dict[str, Any] | None = None, *,
-        form: bool = False, sensitive: bool = False, write: bool = False,
+        form: bool = False, sensitive: bool = False, write: bool = False, timeout: float | None = None,
     ) -> object:
         headers = self.headers.copy()
         if self.cookies:
@@ -49,9 +52,14 @@ class PanelAPI:
             else:
                 data = json.dumps(body).encode()
                 headers["Content-Type"] = "application/json"
+        connection = (
+            _LoopbackHTTPS(self.domain, self.port, timeout=timeout)
+            if timeout is not None
+            else self.connection
+        )
         try:
-            self.connection.request("GET" if body is None else "POST", self.path + endpoint, data, headers)
-            response = self.connection.getresponse()
+            connection.request("GET" if body is None else "POST", self.path + endpoint, data, headers)
+            response = connection.getresponse()
             with response:
                 result = response.read()
                 if response.status != 200:
@@ -84,7 +92,7 @@ class PanelAPI:
             # An unreadable reply leaves an already sent write undecided; callers read the state back.
             raise PanelResponseUnavailable(f"Could not read the 3x-ui response for {endpoint}.") from None
         finally:
-            self.connection.close()
+            connection.close()
 
     def use_token(self, token: str) -> None:
         """Authenticate subsequent requests with an ephemeral Bearer API token."""

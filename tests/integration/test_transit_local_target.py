@@ -25,6 +25,7 @@ from setup3ui.config import port_plan, read_config, validate_config
 from setup3ui.deploy import install as setup
 from setup3ui.deploy import reconfigure
 from setup3ui.deploy.caddy import render_caddy
+from setup3ui.deploy.compose import PANEL_IMAGE
 from setup3ui.deploy.managed import compose
 from setup3ui.diagnostics.connections import _probe
 from setup3ui.panel import inbounds as xray_inbounds
@@ -234,7 +235,7 @@ class TransitLocalTargetIntegrationTests(TestCase):
                 [
                     "docker", "run", "-d", "--name", exit_name, "--network", "host",
                     "--mount", f"type=bind,source={exit_cfg},target=/fixture.json,readonly",
-                    "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+                    "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
                     'set -- /app/bin/xray-linux-*; exec "$1" run -config /fixture.json',
                 ],
                 check=True, capture_output=True,
@@ -382,7 +383,7 @@ class TransitLocalTargetIntegrationTests(TestCase):
                     self.assertNotIn("127.0.0.1", link)
                     self.assertNotIn("9443", link)
                     ob = vless_outbound(link)
-                    ob["settings"]["vnext"][0]["address"] = "127.0.0.1"
+                    ob["settings"]["address"] = "127.0.0.1"
                     sp = _free_port()
                     socks_ports.append(sp)
                     client_cfg["inbounds"].append({
@@ -400,7 +401,7 @@ class TransitLocalTargetIntegrationTests(TestCase):
                     [
                         "docker", "run", "-d", "--name", client_name, "--network", "host",
                         "--mount", f"type=bind,source={client_json},target=/client.json,readonly",
-                        "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+                        "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
                         'set -- /app/bin/xray-linux-*; exec "$1" run -config /client.json',
                     ],
                     check=True, capture_output=True,

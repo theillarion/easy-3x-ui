@@ -24,7 +24,7 @@ BASE = {"domain": "example.org", "email": "ops@example.org"}
 MANUAL = {"type": "field", "inboundTag": ["DIRECT3"], "outboundTag": "kz"}
 OUTBOUND = {
     "tag": "exit-fixture", "protocol": "vless",
-    "settings": {"vnext": [{"address": "exit.example.org", "users": [{"id": "fixture-only-credential"}]}]},
+    "settings": {"address": "exit.example.org", "id": "fixture-only-credential"},
 }
 
 

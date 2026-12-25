@@ -36,7 +36,7 @@ done
 
 # Reuse local copies when available. The private daemon can pull any missing image.
 set --
-for image in ghcr.io/mhsanaei/3x-ui:latest ghcr.io/mhsanaei/3x-ui:2.8.11 \
+for image in ghcr.io/mhsanaei/3x-ui:v3.13.0 ghcr.io/mhsanaei/3x-ui:2.8.11 \
     setup-3x-ui-caddy:2.11.7-l4 certbot/certbot:v5.1.0 ghcr.io/letsencrypt/pebble:latest python:3.13-slim-trixie; do
     if docker image inspect "$image" >/dev/null 2>&1; then
         set -- "$@" "$image"
@@ -45,6 +45,32 @@ done
 if [ "$#" -gt 0 ]; then
     docker image save "$@" | docker exec -i "$daemon" docker --host unix:///sandbox/docker.sock load
 fi
+
+# Pre-bake RU geodata into the disposable daemon's 3x-ui v3.13.0 image so offline and
+# repeated integration tests do not re-download ~110 MiB per container.
+panel_image="ghcr.io/mhsanaei/3x-ui:v3.13.0"
+if ! docker exec "$daemon" docker --host unix:///sandbox/docker.sock image inspect "$panel_image" >/dev/null 2>&1; then
+    docker exec "$daemon" docker --host unix:///sandbox/docker.sock pull "$panel_image"
+fi
+geodir="${TMPDIR:-/tmp}/setup3ui-sandbox-geodata"
+mkdir -p "$geodir"
+for spec in \
+    "geoip_RU.dat:https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" \
+    "geosite_RU.dat:https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat"; do
+    name="${spec%%:*}"
+    url="${spec#*:}"
+    if [ ! -s "$geodir/$name" ]; then
+        tmp_geo="$geodir/$name.tmp.$$"
+        curl -fsSL "$url" -o "$tmp_geo"
+        mv "$tmp_geo" "$geodir/$name"
+    fi
+done
+cat > "$geodir/Dockerfile" <<EOF
+FROM $panel_image
+COPY geoip_RU.dat geosite_RU.dat /app/bin/
+EOF
+tar -C "$geodir" -cf - Dockerfile geoip_RU.dat geosite_RU.dat | \
+    docker exec -i "$daemon" docker --host unix:///sandbox/docker.sock build -q -t "$panel_image" - >/dev/null
 
 run() {
     docker run --rm --network "container:$daemon" -v "$root:/work:ro" -v "$scratch:/sandbox" \

@@ -66,6 +66,9 @@ def extract_outbound_address(outbound: Mapping[str, Any]) -> str | None:
     settings = outbound.get("settings")
     if not isinstance(settings, Mapping):
         return None
+    flat_address = settings.get("address")
+    if isinstance(flat_address, str) and flat_address.strip():
+        return flat_address.strip()
     for key in ("vnext", "servers"):
         entries = settings.get(key)
         if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)) and entries:

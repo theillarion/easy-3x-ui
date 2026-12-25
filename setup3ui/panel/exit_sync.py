@@ -21,6 +21,7 @@ from setup3ui.panel.pinned import (
     PINNED_LOCAL_TARGET_BASE_PORT,
     PINNED_TCP_BASE_PORT,
     PINNED_XHTTP_BASE_PORT,
+    extract_outbound_address,
     resolve_pinned_exits,
 )
 from setup3ui.panel.vless import DEFAULT_REALITY_FINGERPRINT
@@ -224,14 +225,19 @@ def _build_exit_outbound(
     user_id = client.get("id")
     if not isinstance(user_id, str) or not user_id.strip():
         raise ValueError(f"Exit service client {tag} is missing a UUID.")
-    user: dict[str, Any] = {"id": user_id.strip(), "encryption": "none"}
+    settings: dict[str, Any] = {
+        "address": address,
+        "port": port,
+        "id": user_id.strip(),
+        "encryption": "none",
+    }
     flow = client.get("flow")
     if isinstance(flow, str) and flow:
-        user["flow"] = flow
+        settings["flow"] = flow
     return {
         "tag": tag,
         "protocol": "vless",
-        "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+        "settings": settings,
         "streamSettings": {
             "network": "tcp",
             "security": "reality",
@@ -346,13 +352,7 @@ def _read_outbound_tag_and_address(path_str: str) -> tuple[str | None, str | Non
     if not isinstance(data, Mapping):
         return None, None
     tag = data.get("tag") if isinstance(data.get("tag"), str) else None
-    vnext = (data.get("settings") or {}).get("vnext") if isinstance(data.get("settings"), Mapping) else None
-    addr = None
-    if isinstance(vnext, list) and vnext and isinstance(vnext[0], Mapping):
-        raw_addr = vnext[0].get("address")
-        if isinstance(raw_addr, str) and raw_addr.strip():
-            addr = raw_addr.strip()
-    return tag, addr
+    return tag, extract_outbound_address(data)
 
 
 def list_transit_exits(config: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -13,6 +13,7 @@ from setup3ui.certificates.acme import certificate_lock
 from setup3ui.certificates.renewal import UNIT, UNIT_DIR
 from setup3ui.config import has_warp_inbound, is_local_reality
 from setup3ui.deploy.caddy import prepare_caddy_image
+from setup3ui.deploy.compose import PANEL_IMAGE
 from setup3ui.deploy.managed import (
     ROLE_STATE_FILE, backup_installation, compose, restore_role_state, restore_snapshot,
 )
@@ -76,6 +77,9 @@ def _rollback_panel(directory: Path, previous_id: str, image_name: str, backup: 
     for suffix in ("-wal", "-shm"):
         db.with_name(db.name + suffix).unlink(missing_ok=True)
     atomic_write(db, (backup / "x-ui.db").read_bytes(), 0o600)
+    backup_compose = backup / "compose.yml"
+    if backup_compose.is_file():
+        atomic_write(directory / "compose.yml", backup_compose.read_bytes(), 0o600)
     docker("image", "tag", previous_id, image_name)
     compose(directory, "up", "-d", "--no-deps", "--force-recreate", "panel")
 
@@ -100,6 +104,7 @@ def update(directory: Path, config: Mapping[str, Any], component: str | None) ->
             print("Certbot image updated.")
             continue
         image_name = services[service]["image"]
+        target_image = PANEL_IMAGE if service == "panel" else image_name
         container = compose(directory, "ps", "-q", service, capture=True).stdout.strip()
         if not container:
             raise ValueError(f"Start the {service} container before updating it.")
@@ -107,8 +112,8 @@ def update(directory: Path, config: Mapping[str, Any], component: str | None) ->
         if service == "caddy":
             prepare_caddy_image(image_name, refresh=True)
         else:
-            docker("pull", image_name)
-        if _image_id(image_name) == old_id:
+            docker("pull", target_image)
+        if _image_id(target_image) == old_id and image_name == target_image:
             print(f"{service} is up to date.")
             continue
         backup = backup_installation(directory) if service == "panel" else None
@@ -126,8 +131,14 @@ def update(directory: Path, config: Mapping[str, Any], component: str | None) ->
                     "--config",
                     "/etc/caddy/Caddyfile",
                 )
+            elif image_name != target_image:
+                current = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+                current["services"]["panel"]["image"] = target_image
+                atomic_write(compose_path, yaml.safe_dump(current, sort_keys=False).encode(), 0o600)
             compose(directory, "up", "-d", "--no-deps", "--force-recreate", service)
             _panel_health(directory, config)
+            if service == "panel" and config.get("role") in ("exit", "transit"):
+                verify_restored_xray(directory, config["role"], timeout=120.0)
         except (ValueError, OSError, subprocess.CalledProcessError, KeyboardInterrupt):
             try:
                 if backup:

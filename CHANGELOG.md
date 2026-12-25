@@ -16,6 +16,17 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
+### Изменено
+
+- Образ панели зафиксирован на `ghcr.io/mhsanaei/3x-ui:v3.13.0` (`Xray-core v26.12.22`) вместо плавающего `latest`; `update panel` переводит существующий `compose.yml` на зафиксированный тег с откатом при сбое проверки здоровья и запуска Xray.
+- Поддержан плоский формат VLESS/outbound для `Xray-core v26.12.22` (с нормализацией старых `vnext`/`servers` и `mux`), автоматическая загрузка отсутствующих региональных баз `geoip_RU.dat`/`geosite_RU.dat` через API панели при проверке конфига и новые поля настроек `3x-ui v3.13.0` (`inboundListOrder`, `subHwidManualImportOnPage`, `clientTrafficAlertMB`, `clientTrafficAlertMinutes`).
+
+### Исправлено
+
+- В подписке TRANSIT и TRANSIT FAILBACK идут перед DIRECT и DIRECT FAILBACK. Внутри групп учитываются номера узлов, выходы и CDN. Повторное применение конфигурации обновляет штатные индексы v0.10.0 ([I-010](issues/subscription-config-order/README.md)).
+
 ## [0.10.0] - 2026-12-22
 
 ### Добавлено

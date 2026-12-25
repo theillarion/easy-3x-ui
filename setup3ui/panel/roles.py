@@ -12,6 +12,7 @@ from setup3ui import ASSETS
 from setup3ui.config import has_warp_inbound, merge_config, role_asset_root, role_profile
 from setup3ui.panel.inbounds import configured_inbound_tags, default_warp_tag
 from setup3ui.panel.pinned import resolve_pinned_exits
+from setup3ui.panel.vless import normalize_outbound
 from setup3ui.panel.xui_settings import SettingValue, read_xui_settings
 
 MATCHERS = {
@@ -145,7 +146,7 @@ def _outbound(path: str, index: int, files: dict[str, str], *, field: str = "tra
     for section in ("settings", "streamSettings", "mux"):
         if section in outbound and not isinstance(outbound[section], dict):
             raise ValueError(f"{label} must contain an object in {section}.")
-    return outbound
+    return normalize_outbound(outbound)
 
 
 def load_role_inputs(config: Mapping[str, Any]) -> RoleInputs:

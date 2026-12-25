@@ -7,8 +7,8 @@ from setup3ui.config import _load_yaml
 
 SettingValue = bool | int | str
 
-# Settings accepted by the 3x-ui AllSetting API (v3.12).
-# https://github.com/MHSanaei/3x-ui/blob/v3.12.0/internal/web/entity/entity.go
+# Settings accepted by the 3x-ui AllSetting API (v3.13).
+# https://github.com/MHSanaei/3x-ui/blob/v3.13.0/internal/web/entity/entity.go
 MANAGED_FIELDS = frozenset("""
 webListen webDomain webPort webCertFile webKeyFile webBasePath subListen subPort subPath subDomain
 subCertFile subKeyFile subURI subJsonPath subJsonURI subClashPath subClashURI subThemeDir
@@ -20,19 +20,19 @@ publicIpv6Detect restartXrayOnClientDepleted restartXrayOnClientDisable smtpEnab
 subCalendarExpireInclusive subClashAutoDetect subClashEnable subClashEnableRouting subClashRemoteDNS
 subEnable subEnableRouting subEncrypt subHappAlwaysHwid subHappAutoConnect subHappAutoDetect
 subHappExcludeApns subHappNoLimit subHappNotificationExpire subHappSubExpire subHideSettings
-subHwidRejectWithConfig subIncyAppAutoDetect subIncyEnableRouting subInfoNodeEnable
+subHwidManualImportOnPage subHwidRejectWithConfig subIncyAppAutoDetect subIncyEnableRouting subInfoNodeEnable
 subJsonAlwaysArray subJsonAutoDetect subJsonEnable subRateLimitEnable subShowIdentityOnAllLinks
 tgBotBackup tgBotEnable twoFactorEnable wechatEnable wechatReportEnable
 """.split())
 INTEGER_FIELDS = frozenset("""
-discordCpu discordMemory expireDiff externalTrafficInformInterval ldapDefaultExpiryDays
+clientTrafficAlertMB clientTrafficAlertMinutes discordCpu discordMemory expireDiff externalTrafficInformInterval ldapDefaultExpiryDays
 ldapDefaultLimitIP ldapDefaultTotalGB ldapPort nodeDownThreshold nodeTrafficFetchTimeout
 outboundDownThreshold pageSize publicIpRefreshMinutes sessionMaxAge smtpCpu smtpMemory smtpPort
 subRateLimit subUpdates tgCpu tgMemory trafficDiff warpUpdateInterval wechatCpu wechatMemory
 """.split())
 STRING_FIELDS = frozenset("""
 datepicker discordAdminIds discordBotToken discordChannelId discordEnabledEvents discordLang
-discordRunTime externalSubUserAgent externalTrafficInformURI ipLimitAllowlist ldapBaseDN ldapBindDN
+discordRunTime externalSubUserAgent externalTrafficInformURI inboundListOrder ipLimitAllowlist ldapBaseDN ldapBindDN
 ldapFlagField ldapHost ldapInboundTags ldapPassword ldapSyncCron ldapTruthyValues ldapUserAttr
 ldapUserFilter ldapVlessField networkTrafficInterface networkTrafficMode panelOutbound
 publicIpv4Override publicIpv6Override realityScanCandidates remarkTemplate smtpEnabledEvents
@@ -75,9 +75,10 @@ INTEGER_RANGES = {
     "externalTrafficInformInterval": (5, 3600),
     "nodeTrafficFetchTimeout": (1, 30),
     **{f"{prefix}{metric}": (0, 100) for prefix in ("tg", "smtp", "wechat", "discord") for metric in ("Cpu", "Memory")},
-    **{key: (0, None) for key in ("ldapDefaultTotalGB", "ldapDefaultExpiryDays", "ldapDefaultLimitIP", "warpUpdateInterval")},
+    **{key: (0, None) for key in ("clientTrafficAlertMB", "clientTrafficAlertMinutes", "ldapDefaultTotalGB", "ldapDefaultExpiryDays", "ldapDefaultLimitIP", "warpUpdateInterval")},
 }
 CHOICES = {
+    "inboundListOrder": ("id", "remark", "port", "protocol", "subSortIndex"),
     "subProfileMode": ("none", "builtin", "custom"),
     "subHostSortMode": ("inbound-first", "hosts-first"),
     "networkTrafficMode": ("legacy", "auto", "manual"),

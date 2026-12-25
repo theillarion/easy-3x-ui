@@ -18,6 +18,7 @@ import yaml
 
 from setup3ui.config import port_plan, validate_config
 from setup3ui.deploy import install, reconfigure
+from setup3ui.deploy.compose import PANEL_IMAGE
 from setup3ui.deploy.managed import compose
 from setup3ui.host.docker import docker
 from setup3ui.panel.api import PanelAPI
@@ -41,7 +42,7 @@ def _free_udp_port() -> int:
 def _xray_wg_keypair() -> tuple[str, str]:
     out = docker(
         "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh",
-        "ghcr.io/mhsanaei/3x-ui:latest", "-c", 'set -- /app/bin/xray-linux-*; exec "$1" wg',
+        PANEL_IMAGE, "-c", 'set -- /app/bin/xray-linux-*; exec "$1" wg',
         capture=True,
     ).stdout
     priv = pub = ""
@@ -103,7 +104,7 @@ class WarpRuntimeIntegrationTests(unittest.TestCase):
         docker(
             "run", "-d", "--name", wg_name, "--network", "host",
             "--mount", f"type=bind,source={wg_cfg_file},target=/wg.json,readonly",
-            "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -config /wg.json',
             capture=True,
         )
@@ -148,7 +149,7 @@ class WarpRuntimeIntegrationTests(unittest.TestCase):
         # Allow 127.0.0.1 target in test-only freedom/wireguard check by testing route + WG tunnel with xray binary.
         exit_test = docker(
             "run", "--rm", "-i", "--network", "none", "--entrypoint", "/bin/sh",
-            "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -test -config stdin:',
             input_text=json.dumps(exit_tpl), capture=True,
         )
@@ -177,7 +178,7 @@ class WarpRuntimeIntegrationTests(unittest.TestCase):
         docker(
             "run", "-d", "--name", live_name, "--network", "host",
             "--mount", f"type=bind,source={live_file},target=/live.json,readonly",
-            "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -config /live.json',
             capture=True,
         )
@@ -204,7 +205,7 @@ class WarpRuntimeIntegrationTests(unittest.TestCase):
         )
         transit_test = docker(
             "run", "--rm", "-i", "--network", "none", "--entrypoint", "/bin/sh",
-            "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -test -config stdin:',
             input_text=json.dumps(transit_tpl), capture=True,
         )

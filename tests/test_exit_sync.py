@@ -82,7 +82,8 @@ class ExitSyncTests(TestCase):
         )
         self.assertEqual(slug, "en3")
         self.assertEqual(transit_ob["tag"], "transit-en3")
-        self.assertEqual(transit_ob["settings"]["vnext"][0]["address"], "en3.example.org")
+        self.assertEqual(transit_ob["settings"]["address"], "en3.example.org")
+        self.assertNotIn("vnext", transit_ob["settings"])
         self.assertIsNotNone(warp_ob)
         assert warp_ob is not None
         self.assertEqual(warp_ob["tag"], "warp-en3")
@@ -443,7 +444,8 @@ class ExitSyncTests(TestCase):
             fallback_host="master.en4.example.org",
         )
         self.assertEqual(slug, "en4")
-        self.assertEqual(t_ob["settings"]["vnext"][0]["address"], "en4.example.org")
+        self.assertEqual(t_ob["settings"]["address"], "en4.example.org")
+        self.assertNotIn("vnext", t_ob["settings"])
         self.assertIsNone(w_ob)
 
         # fetch_exit_outbounds_interactive: token_file+auth_file error, non-interactive error, interactive token, interactive login

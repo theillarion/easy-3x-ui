@@ -19,6 +19,12 @@ features/
 │   └── README.md
 ├── prebuilt-caddy-image/
 │   └── README.md
+├── random-xhttp-path/
+│   └── README.md
+├── reality-sni-pool/
+│   └── README.md
+├── subscription-route-guide/
+│   └── README.md
 ├── transit-cli-add-exit/
 │   └── README.md
 ├── transit-pinned-exits/
@@ -43,6 +49,9 @@ features/
 - `F-010` · [Единый CLI-интерфейс и аутентификация для `exit`, `node` и `client`](unified-cli-interface/README.md) · Готово
 - `F-011` · [Управление CDN на действующем сервере, CLI-команды `cdn` и поддержка Timeweb](cdn-management/README.md) · Готово
 - `F-012` · [Шапка CLI с версией и контактами](cli-header/README.md) · Идея
+- `F-013` · [Памятка по выбору маршрута в описании подписки](subscription-route-guide/README.md) · В работе
+- `F-014` · [Автозаполнение пула SNI при выборе цели REALITY, как в 3x-ui](reality-sni-pool/README.md) · Идея
+- `F-015` · [Рандомизация пути XHTTP по умолчанию](random-xhttp-path/README.md) · Идея
 
 ## Как добавить идею
 

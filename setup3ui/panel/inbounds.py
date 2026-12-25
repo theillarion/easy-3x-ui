@@ -3,7 +3,7 @@
 import json
 import re
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ from setup3ui.panel.pinned import PinnedExit, resolve_pinned_exits
 
 KEY_COMMAND = 'set -- /app/bin/xray-linux-*; exec "$1" x25519'
 
-SUBSCRIPTION_SORT_INDEX = {
+LEGACY_SORT_INDEX = {
     "primary": 10,
     "cdn": 20,
     "failback": 30,
@@ -26,11 +26,46 @@ SUBSCRIPTION_SORT_INDEX = {
 }
 
 
-def apply_subscription_sort_index(inbound: dict[str, Any], kind: str) -> None:
-    """Set the default subscription order unless the administrator customized it."""
-    if inbound.get("subSortIndex") not in (None, 0, 1):
-        return
-    inbound["subSortIndex"] = SUBSCRIPTION_SORT_INDEX[kind]
+def _natural_key(label: str) -> tuple[str | int, ...]:
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", label.lower()))
+
+
+class SubscriptionOrder:
+    """Assign independent ranges to groups, numbered nodes and local routes."""
+
+    def __init__(self, config: Mapping[str, Any], exit_slugs: Iterable[str] = ()) -> None:
+        label = host_remark(config.get("domain") or config.get("reality_address") or "")
+        suffix = re.search(r"[0-9]+$", label)
+        number = int(suffix[0]) if suffix else 0
+        self.node = number if number < 1000 else 0
+        self.direct = config.get("role") == "exit"
+        slugs = sorted(exit_slugs, key=lambda s: (_natural_key(s), s))
+        self.exits = {slug: i for i, slug in enumerate(slugs, 1)}
+        backends = sorted(config.get("cdn") or (), key=lambda b: (b["provider"], b["edge"], b["port"]))
+        self.cdns = {item["port"]: i for i, item in enumerate(backends, 1)}
+
+    def index(self, kind: str, route: str | int | None = None) -> int:
+        """Keep node and route ranks below the next group's lower bound."""
+        group = LEGACY_SORT_INDEX[kind] // 10
+        if self.direct and kind in ("primary", "failback"):
+            group = 7 if kind == "primary" else 8
+        rank = 0
+        if isinstance(route, str):
+            rank = self.exits[route]
+        elif isinstance(route, int):
+            rank = self.cdns.get(route, 1)
+        return group * 100_000_000 + self.node * 100_000 + rank
+
+    def apply(
+        self, inbound: dict[str, Any], kind: str, route: str | int | None = None,
+        *, previous: "SubscriptionOrder | None" = None,
+    ) -> None:
+        """Migrate only panel defaults and the previously generated index."""
+        value = inbound.get("subSortIndex")
+        if value in (None, 0, 1, LEGACY_SORT_INDEX[kind]) or (
+            previous is not None and value == previous.index(kind, route)
+        ):
+            inbound["subSortIndex"] = self.index(kind, route)
 
 
 def default_reality_tag(config: Mapping[str, Any], *, xhttp: bool) -> str:
@@ -222,7 +257,9 @@ def _reality(
 
 def _pinned_inbounds(
     image: str, config: Mapping[str, Any], pinned: PinnedExit,
+    *, order: SubscriptionOrder | None = None,
 ) -> list[tuple[dict[str, Any], str | None]]:
+    order = order or SubscriptionOrder(config, [pinned.slug])
     items: list[tuple[dict[str, Any], str | None]] = []
     target = f"127.0.0.1:{pinned.local_target_port}"
     if pinned.tcp_backend_port is not None and pinned.tcp_tag is not None:
@@ -241,7 +278,7 @@ def _pinned_inbounds(
             listen="127.0.0.1",
             proxy_remark=pinned_host_remark(config["reality_address"], pinned.slug),
         )
-        apply_subscription_sort_index(inbound, "pinned")
+        order.apply(inbound, "pinned", pinned.slug)
         items.append(
             (
                 inbound,
@@ -262,7 +299,7 @@ def _pinned_inbounds(
             exclude_from_sub=pinned.xhttp_exclude_from_sub,
             listen="127.0.0.1",
         )
-        apply_subscription_sort_index(inbound, "pinned_failback")
+        order.apply(inbound, "pinned_failback", pinned.slug)
         items.append(
             (
                 inbound,
@@ -285,7 +322,7 @@ def _warp_reality(image: str, config: Mapping[str, Any]) -> dict[str, Any]:
         tag=config.get("warp_tag", default_warp_tag(config)),
         exclude_from_sub=False,
     )
-    apply_subscription_sort_index(inbound, "warp")
+    SubscriptionOrder(config).apply(inbound, "warp")
     return inbound
 
 
@@ -311,7 +348,9 @@ def default_cdn_tag(backend: Mapping[str, Any]) -> str:
     return f"in-{backend['port']}-xhttp-cdn-{backend['provider']}"
 
 
-def build_cdn_inbound(backend: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+def build_cdn_inbound(
+    backend: Mapping[str, Any], config: Mapping[str, Any], *, order: SubscriptionOrder | None = None,
+) -> dict[str, Any]:
     """Build a local XHTTP CDN inbound dictionary from template and backend config."""
     inbound = _template(backend["provider"], config, network="xhttp", security="none")
     inbound.update(port=backend["port"], listen="127.0.0.1")
@@ -326,7 +365,7 @@ def build_cdn_inbound(backend: Mapping[str, Any], config: Mapping[str, Any]) -> 
     elif config.get("role") == "transit" and backend["provider"] not in (config.get("inbound_templates") or {}):
         inbound["remark"] = default_cdn_remark(backend["provider"], role="transit")
     proxy["remark"] = cdn_host_remark(backend, config)
-    apply_subscription_sort_index(inbound, "cdn")
+    (order or SubscriptionOrder(config)).apply(inbound, "cdn", backend["port"])
     _apply_role_sniffing(inbound, config)
     return inbound
 
@@ -514,23 +553,25 @@ def create_inbounds(api: PanelAPI, config: Mapping[str, Any], image: str) -> Non
     tags = configured_inbound_tags(config)
     if "api" in tags or len(tags) != len(set(tags)):
         raise ValueError("Inbound tags must be unique and cannot use the reserved API tag.")
+    exits = resolve_pinned_exits(config, strict=True)
+    order = SubscriptionOrder(config, (item.slug for item in exits))
     for flag, xhttp in (("reality", False), ("direct_xhttp", True)):
         if config[flag]:
             inbound = _reality(image, config, xhttp=xhttp)
-            apply_subscription_sort_index(inbound, "failback" if xhttp else "primary")
+            order.apply(inbound, "failback" if xhttp else "primary")
             inbounds.append((inbound, None, None))
     if has_warp_inbound(config):
         inbounds.append((_warp_reality(image, config), None, None))
-    for pinned in resolve_pinned_exits(config, strict=True):
+    for pinned in exits:
         xhttp_label = (
             pinned_host_remark(config["direct_xhttp_address"], pinned.slug)
             if "direct_xhttp_address" in config
             else None
         )
-        for inbound, flag_host in _pinned_inbounds(image, config, pinned):
+        for inbound, flag_host in _pinned_inbounds(image, config, pinned, order=order):
             is_xhttp = inbound["streamSettings"]["network"] == "xhttp"
             inbounds.append((inbound, flag_host, xhttp_label if is_xhttp else None))
-    inbounds.extend((_cdn(backend, config), None, None) for backend in config["cdn"])
+    inbounds.extend((_cdn(backend, config, order=order), None, None) for backend in config["cdn"])
     for inbound, flag_host, host_label in inbounds:
         inbound["remark"] = inbound_remark(config, inbound["remark"], flags, flag_host=flag_host)
         add_inbound(api, inbound, config, host_label=host_label)

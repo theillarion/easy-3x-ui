@@ -323,8 +323,8 @@ class TransportTests(TestCase):
                     }
                     for index, item in enumerate(inbounds):
                         outbound = exports[item["id"]]
-                        server, = outbound["settings"]["vnext"]
-                        self.assertEqual(server["users"][0]["id"], client["uuid"])
+                        server = outbound["settings"]
+                        self.assertEqual(server["id"], client["uuid"])
                         server["address"] = "127.0.0.1"
                         stream = outbound["streamSettings"]
                         if item["port"] in (8082, 8083):

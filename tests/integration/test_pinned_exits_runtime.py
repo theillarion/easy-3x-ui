@@ -27,6 +27,7 @@ from setup3ui.config import port_plan, read_config, validate_config
 from setup3ui.deploy import install as setup
 from setup3ui.deploy import reconfigure
 from setup3ui.deploy.caddy import render_caddy
+from setup3ui.deploy.compose import PANEL_IMAGE
 from setup3ui.panel import inbounds as xray_inbounds
 from setup3ui.panel import roles, tls as panel_tls
 from setup3ui.panel.api import PanelAPI
@@ -50,7 +51,7 @@ def _start_xray_socks_exit(name: str, port: int, hosts: dict[str, str]) -> tuple
         [
             "docker", "run", "-d", "--name", name, "--network", "host",
             "--mount", f"type=bind,source={cfg},target=/fixture.json,readonly",
-            "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -config /fixture.json',
         ],
         check=True,
@@ -380,7 +381,7 @@ class PinnedExitsIntegrationTests(TestCase):
             ob = vless_outbound(link)
             sni = ob["streamSettings"]["realitySettings"]["serverName"]
             net = ob["streamSettings"]["network"]
-            ob["settings"]["vnext"][0]["address"] = "127.0.0.1"
+            ob["settings"]["address"] = "127.0.0.1"
             sp = _free_port()
             by_sni[(sni, net)] = sp
             client_cfg["inbounds"].append({"tag": f"in-{idx}", "listen": "127.0.0.1", "port": sp, "protocol": "socks", "settings": {"auth": "noauth"}})
@@ -393,7 +394,7 @@ class PinnedExitsIntegrationTests(TestCase):
             [
                 "docker", "run", "-d", "--name", client_name, "--network", "host",
                 "--mount", f"type=bind,source={client_json},target=/client.json,readonly",
-                "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+                "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
                 'set -- /app/bin/xray-linux-*; exec "$1" run -config /client.json',
             ],
             check=True,
@@ -445,7 +446,7 @@ class PinnedExitsIntegrationTests(TestCase):
         self.assertEqual(len(links_after), 5)
         fb_link = next(link for link in links_after if "sni=exit-a.ru1.example.org" in link and "type=xhttp" in link)
         fb_ob = vless_outbound(fb_link)
-        fb_ob["settings"]["vnext"][0]["address"] = "127.0.0.1"
+        fb_ob["settings"]["address"] = "127.0.0.1"
         sp_fb = _free_port()
         fb_json = root / "fb-client.json"
         fb_json.write_text(json.dumps({
@@ -457,7 +458,7 @@ class PinnedExitsIntegrationTests(TestCase):
             [
                 "docker", "run", "-d", "--name", fb_name, "--network", "host",
                 "--mount", f"type=bind,source={fb_json},target=/client.json,readonly",
-                "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+                "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
                 'set -- /app/bin/xray-linux-*; exec "$1" run -config /client.json',
             ],
             check=True,

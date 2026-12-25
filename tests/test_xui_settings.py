@@ -89,3 +89,26 @@ class XuiSettingsTests(TestCase):
             "twoFactorToken": "JBSWY3DPEHPK3PXP",
             "subJsonUserAgentRegex": "^app/",
         })
+
+    def test_v313_settings_validation(self) -> None:
+        self.path.write_text(
+            "inboundListOrder: subSortIndex\n"
+            "subHwidManualImportOnPage: true\n"
+            "clientTrafficAlertMB: 5000\n"
+            "clientTrafficAlertMinutes: 30\n"
+        )
+        self.assertEqual(read_xui_settings(self.path), {
+            "inboundListOrder": "subSortIndex",
+            "subHwidManualImportOnPage": True,
+            "clientTrafficAlertMB": 5000,
+            "clientTrafficAlertMinutes": 30,
+        })
+        for body, error in (
+            ("inboundListOrder: invalid\n", "inboundListOrder must be one of"),
+            ("clientTrafficAlertMB: -1\n", "clientTrafficAlertMB must be at least 0"),
+            ("clientTrafficAlertMinutes: -1\n", "clientTrafficAlertMinutes must be at least 0"),
+            ("subHwidManualImportOnPage: 'yes'\n", "subHwidManualImportOnPage must be true or false"),
+        ):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, error):
+                self.path.write_text(body)
+                read_xui_settings(self.path)

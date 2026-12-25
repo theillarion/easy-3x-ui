@@ -86,9 +86,9 @@ def prepare_transit(
     staged = replace(update, plan=replace(blocked, template=revise_xray_template(guarded, blocked.template)))
     if transition:
         if guarded != update.current_template:
-            check_xray(directory, guarded)
+            check_xray(directory, guarded, api=api)
         if staged.plan.template != guarded:
-            check_xray(directory, staged.plan.template)
+            check_xray(directory, staged.plan.template, api=api)
     return TransitUpdate(update, guarded, staged, tags, exits, transition, warp_exits, allow_disabled)
 
 

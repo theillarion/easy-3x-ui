@@ -256,24 +256,60 @@ class InboundTemplateTests(TestCase):
         tags = inbounds.configured_inbound_tags(config)
         self.assertEqual(
             {tag: added[tag]["subSortIndex"] for tag in tags},
-            dict(zip(tags, (10, 30, 40, 50, 60, 20), strict=True)),
+            dict(zip(tags, (100_100_000, 300_100_000, 400_100_000, 500_100_001, 600_100_001, 200_100_001), strict=True)),
         )
 
     def test_subscription_sort_index_keeps_administrator_order(self) -> None:
+        order = inbounds.SubscriptionOrder({"domain": "ru2.example.org"})
         for kind, index in (
             ("primary", 10), ("cdn", 20), ("failback", 30),
             ("warp", 40), ("pinned", 50), ("pinned_failback", 60),
         ):
-            for value in (None, 0, 1):
+            for value in (None, 0, 1, index):
                 inbound: dict[str, object] = {}
                 if value is not None:
                     inbound["subSortIndex"] = value
                 with self.subTest(kind=kind, value=value):
-                    inbounds.apply_subscription_sort_index(inbound, kind)
-                    self.assertEqual(inbound["subSortIndex"], index)
-        custom = {"subSortIndex": 7}
-        inbounds.apply_subscription_sort_index(custom, "cdn")
-        self.assertEqual(custom["subSortIndex"], 7)
+                    order.apply(inbound, kind)
+                    self.assertEqual(inbound["subSortIndex"], order.index(kind))
+        for value in (7, 10, 30):
+            custom = {"subSortIndex": value}
+            order.apply(custom, "cdn", 8080, previous=order)
+            self.assertEqual(custom["subSortIndex"], value)
+
+    def test_subscription_order_across_nodes_and_reordered_exits(self) -> None:
+        rows = []
+        for role, labels in (("exit", ("en10", "en2")), ("transit", ("ru2", "ru1"))):
+            for label in labels:
+                config = {"role": role, "domain": f"{label}.example.org"}
+                exits = ("en10", "en2")
+                order = inbounds.SubscriptionOrder(config, exits)
+                for kind in ("failback", "primary"):
+                    rows.append((order.index(kind), f"{label}-{kind}"))
+                if role == "transit":
+                    for kind in ("pinned_failback", "pinned"):
+                        for slug in exits:
+                            rows.append((order.index(kind, slug), f"{label}-{kind}-{slug}"))
+                    rows.extend((order.index(k), f"{label}-{k}") for k in ("warp", "cdn"))
+        self.assertEqual(len(set(index for index, _ in rows)), len(rows))
+        self.assertEqual([name for _, name in sorted(rows)], [
+            "ru1-primary", "ru2-primary", "ru1-cdn", "ru2-cdn",
+            "ru1-failback", "ru2-failback", "ru1-warp", "ru2-warp",
+            "ru1-pinned-en2", "ru1-pinned-en10", "ru2-pinned-en2", "ru2-pinned-en10",
+            "ru1-pinned_failback-en2", "ru1-pinned_failback-en10",
+            "ru2-pinned_failback-en2", "ru2-pinned_failback-en10",
+            "en2-primary", "en10-primary", "en2-failback", "en10-failback",
+        ])
+
+    def test_cdn_insert_moves_only_generated_ranks(self) -> None:
+        first = {"provider": "yandex", "port": 8080, "edge": "a.example.org"}
+        new = {"provider": "selectel", "port": 8082, "edge": "b.example.org"}
+        old = inbounds.SubscriptionOrder({"cdn": [first]})
+        order = inbounds.SubscriptionOrder({"cdn": [first, new]})
+        row = {"subSortIndex": old.index("cdn", 8080)}
+        order.apply(row, "cdn", 8080, previous=old)
+        self.assertLess(order.index("cdn", 8082), row["subSortIndex"])
+        self.assertEqual(row["subSortIndex"], order.index("cdn", 8080))
 
     def test_multiple_backends_from_one_provider_get_distinct_listener_port_tags(
         self,

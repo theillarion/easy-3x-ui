@@ -34,7 +34,7 @@ from setup3ui.panel.clients import (
 )
 from setup3ui.panel.health import verify_local_reality_target
 from setup3ui.panel.inbounds import (
-    _pinned_inbounds, _warp_reality, add_inbound, apply_subscription_sort_index, build_cdn_inbound,
+    SubscriptionOrder, _pinned_inbounds, _warp_reality, add_inbound, build_cdn_inbound,
     cdn_host_remark, default_reality_tag, default_warp_tag, disabled_configured_inbound_tags, host_remark,
     inbound_remark, pinned_host_remark, prepare_host, write_host,
 )
@@ -264,6 +264,8 @@ def apply_config(
     desired_pinned = resolve_pinned_exits(desired, strict=False)
     current_pinned_by_slug = {item.slug: item for item in current_pinned}
     desired_pinned_by_slug = {item.slug: item for item in desired_pinned}
+    old_order = SubscriptionOrder(current, current_pinned_by_slug)
+    order = SubscriptionOrder(desired, desired_pinned_by_slug)
     added_pinned = [item for item in desired_pinned if item.slug not in current_pinned_by_slug]
     removed_pinned = [item for item in current_pinned if item.slug not in desired_pinned_by_slug]
     removed_warp_inbound = has_warp_inbound(current) and not has_warp_inbound(desired)
@@ -362,7 +364,7 @@ def apply_config(
             )
             previous = listener(inbounds, current_port, "xhttp" if xhttp else "tcp", "reality")
             inbound = deepcopy(previous)
-            apply_subscription_sort_index(inbound, "failback" if xhttp else "primary")
+            order.apply(inbound, "failback" if xhttp else "primary", previous=old_order)
             transport_keys = TRANSPORT_KEYS - ({"reality_address"} if xhttp else {"direct_xhttp_path"})
             if changed & transport_keys:
                 _edit_reality(inbound, desired, is_xhttp=xhttp)
@@ -399,7 +401,7 @@ def apply_config(
         if has_warp_inbound(current) and not removed_warp_inbound:
             previous = listener(inbounds, current["warp_backend_port"], "tcp", "reality")
             inbound = deepcopy(previous)
-            apply_subscription_sort_index(inbound, "warp")
+            order.apply(inbound, "warp", previous=old_order)
             stream = inbound["streamSettings"]
             reality = stream["realitySettings"]
             reality.update(
@@ -428,7 +430,7 @@ def apply_config(
             if item.tcp_backend_port is not None and prev_pinned.tcp_backend_port is not None and item.tcp_tag is not None:
                 previous = listener(inbounds, prev_pinned.tcp_backend_port, "tcp", "reality")
                 inbound = deepcopy(previous)
-                apply_subscription_sort_index(inbound, "pinned")
+                order.apply(inbound, "pinned", item.slug, previous=old_order)
                 stream = inbound["streamSettings"]
                 reality = stream["realitySettings"]
                 reality.update(
@@ -454,7 +456,7 @@ def apply_config(
             if item.xhttp_backend_port is not None and prev_pinned.xhttp_backend_port is not None and item.xhttp_tag is not None:
                 previous = listener(inbounds, prev_pinned.xhttp_backend_port, "xhttp", "reality")
                 inbound = deepcopy(previous)
-                apply_subscription_sort_index(inbound, "pinned_failback")
+                order.apply(inbound, "pinned_failback", item.slug, previous=old_order)
                 stream = inbound["streamSettings"]
                 reality = stream["realitySettings"]
                 reality.update(
@@ -520,8 +522,8 @@ def apply_config(
             backend = next_cdns[port]
             previous = listener(inbounds, port, "xhttp", "none")
             inbound = deepcopy(previous)
-            apply_subscription_sort_index(inbound, "cdn")
-            template = build_cdn_inbound(backend, desired)
+            order.apply(inbound, "cdn", port, previous=old_order)
+            template = build_cdn_inbound(backend, desired, order=order)
             expected_host_remark = cdn_host_remark(backend, desired)
             current_proxies = inbound["streamSettings"].get("externalProxy")
             current_host_remark = (
@@ -564,7 +566,7 @@ def apply_config(
     if apply_role:
         assert api is not None
         if role == "transit":
-            added_cdn_tags = [build_cdn_inbound(next_cdns[port], desired)["tag"] for port in sorted(added)]
+            added_cdn_tags = [build_cdn_inbound(next_cdns[port], desired, order=order)["tag"] for port in sorted(added)]
             added_tags = (
                 ([saved_tags["warp_tag"]] if added_warp_inbound else [])
                 + [tag for item in added_pinned for tag in item.inbound_tags]
@@ -619,9 +621,9 @@ def apply_config(
             guard = revise_xray_template(
                 original_template, with_transit_block(original_template, [*transit.tags, *aliases.values()]),
             )
-            check_xray(directory, guard)
+            check_xray(directory, guard, api=api)
         if role != "none":
-            check_xray(directory, translated_template)
+            check_xray(directory, translated_template, api=api)
 
     panel, subscription = desired["panel_domain"], desired["subscription_domain"]
     domains = [panel, subscription, *(item["origin"] for item in next_cdns.values())]
@@ -703,7 +705,7 @@ def apply_config(
             assert api is not None
             for port in sorted(ports):
                 mark_database_write()
-                inbound = build_cdn_inbound(next_cdns[port], desired)
+                inbound = build_cdn_inbound(next_cdns[port], desired, order=order)
                 inbound["remark"] = inbound_remark(desired, inbound["remark"], flags)
                 add_inbound(api, inbound, desired)
 
@@ -719,7 +721,7 @@ def apply_config(
                 for item in added_pinned:
                     xhttp_addr = desired.get("direct_xhttp_address") or desired.get("reality_address") or desired["panel_domain"]
                     xhttp_label = pinned_host_remark(xhttp_addr, item.slug)
-                    for inbound, flag_host in _pinned_inbounds(image, desired, item):
+                    for inbound, flag_host in _pinned_inbounds(image, desired, item, order=order):
                         inbound["remark"] = inbound_remark(desired, inbound["remark"], flags, flag_host=flag_host)
                         mark_database_write()
                         is_xhttp = inbound["streamSettings"]["network"] == "xhttp"

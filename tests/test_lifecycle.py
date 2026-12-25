@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 
 from setup3ui.config import validate_config
 from setup3ui.deploy import lifecycle
-from setup3ui.deploy.compose import render_compose
+from setup3ui.deploy.compose import PANEL_IMAGE, render_compose
 
 
 class LifecycleTests(TestCase):
@@ -33,7 +33,7 @@ class LifecycleTests(TestCase):
         self.backup = self.root / "backup"
         self.backup.mkdir()
         (self.backup / "x-ui.db").write_bytes(self.db.read_bytes())
-        self.image = "ghcr.io/mhsanaei/3x-ui:latest"
+        self.image = PANEL_IMAGE
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.output = StringIO()
@@ -62,6 +62,50 @@ class LifecycleTests(TestCase):
         self.assertEqual(self.compose.call_count, 2)
         self.snapshot.assert_not_called()
         self.health.assert_not_called()
+
+    def test_update_panel_migrates_compose_image_and_rolls_back_on_failure(self) -> None:
+        legacy_image = "ghcr.io/mhsanaei/3x-ui:latest"
+        old_compose = self.compose_file.read_text(encoding="utf-8").replace(PANEL_IMAGE, legacy_image)
+        self.compose_file.write_text(old_compose, encoding="utf-8")
+        (self.backup / "compose.yml").write_text(old_compose, encoding="utf-8")
+        self.compose.side_effect = [
+            CompletedProcess([], 0, json.dumps({"services": {"panel": {"image": legacy_image}}})),
+            CompletedProcess([], 0, "container-id"),
+            None,
+            None,
+            None,
+        ]
+        self.docker.side_effect = [
+            CompletedProcess([], 0, "old"),
+            CompletedProcess([], 0),
+            CompletedProcess([], 0, "new"),
+            CompletedProcess([], 0),
+        ]
+        self.health.side_effect = [ValueError("new panel is unhealthy"), None]
+        with self.assertRaisesRegex(ValueError, "new panel is unhealthy"):
+            lifecycle.update(self.app, self.config, "panel")
+        self.docker.assert_any_call("pull", PANEL_IMAGE)
+        self.docker.assert_any_call("image", "tag", "old", legacy_image)
+        self.assertEqual(self.compose_file.read_text(encoding="utf-8"), old_compose)
+
+    def test_update_panel_verifies_xray_for_exit_and_transit_roles(self) -> None:
+        self.compose.side_effect = [
+            CompletedProcess([], 0, self.install_images()),
+            CompletedProcess([], 0, "container-id"),
+            None,
+        ]
+        self.docker.side_effect = [
+            CompletedProcess([], 0, "old"),
+            CompletedProcess([], 0),
+            CompletedProcess([], 0, "new"),
+        ]
+        role_cfg = validate_config(
+            {"role": "exit", "domain": "example.org", "email": "fixture@example.org"}
+        )
+        with patch.object(lifecycle, "verify_restored_xray") as verify_xray:
+            lifecycle.update(self.app, role_cfg, "panel")
+        verify_xray.assert_called_once_with(self.app, "exit", timeout=120.0)
+        self.assertIn("panel updated.", self.output.getvalue())
 
     def test_bad_updated_panel_restores_previous_image_and_db(self) -> None:
         self.compose.side_effect = [

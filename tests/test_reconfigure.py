@@ -459,7 +459,7 @@ class ReconfigureTests(TestCase):
                 "port": 8444 if network == "raw" else 8443,
                 "settings": {"clients": [{"email": "existing-client"}]},
                 "streamSettings": json.dumps(stream) if network == "raw" else stream,
-                "subSortIndex": 7 if network == "xhttp" else 0,
+                "subSortIndex": 7 if network == "xhttp" else 10,
             })
         api = self.login.return_value
         api.call.side_effect = lambda endpoint, *_args, **_kwargs: (
@@ -480,7 +480,7 @@ class ReconfigureTests(TestCase):
             self.assertEqual(reality["settings"]["serverName"], "new.example.org")
         self.assertEqual(updates["panel/api/inbounds/update/1"]["streamSettings"]["externalProxy"][0]["dest"], "front.example.org")
         self.assertEqual(updates["panel/api/inbounds/update/2"]["streamSettings"]["xhttpSettings"]["path"], "/new/")
-        self.assertEqual(updates["panel/api/inbounds/update/1"]["subSortIndex"], 10)
+        self.assertEqual(updates["panel/api/inbounds/update/1"]["subSortIndex"], 100_000_000)
         self.assertEqual(updates["panel/api/inbounds/update/2"]["subSortIndex"], 7)
         api.call.assert_any_call("panel/api/server/restartXrayService", {})
         self.assertEqual(yaml.safe_load(self.config.read_text()), desired)

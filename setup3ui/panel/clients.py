@@ -54,7 +54,7 @@ class Export:
                 outbound = vless_outbound(link)
             except ValueError:
                 continue
-            server = outbound["settings"]["vnext"][0]
+            server = outbound["settings"]
             stream = outbound["streamSettings"]
             network = "tcp" if stream["network"] == "raw" else stream["network"]
             if (server["port"], network, stream["security"]) != (self.port, self.network, self.security):
@@ -66,7 +66,7 @@ class Export:
                     reality["serverName"] = self.server_names[0]
                 if reality["shortId"] in self.short_ids:
                     reality["shortId"] = self.short_ids[0]
-            if server["users"][0]["id"] == uuid and outbound not in matches:
+            if server["id"] == uuid and outbound not in matches:
                 matches.append(outbound)
         if len(matches) != 1:
             raise ValueError(f"Expected one public VLESS link for inbound {self.tag!r}, got {len(matches)}.")

@@ -23,9 +23,16 @@ issues/
 │   └── README.md
 ├── reality-chrome-fingerprint-tspu/
 │   └── README.md
+├── reality-shared-sni-timeouts/
+│   └── README.md
 ├── role-drift-redacted-before-aliases/
 │   └── README.md
 ├── subscription-config-order/
+│   └── README.md
+├── transit-ipv6-timeouts/
+│   ├── README.md
+│   └── downloads.csv
+├── xhttp-cdn-download-stall/
 │   └── README.md
 └── xhttp-seq-placement-old-client/
     └── README.md
@@ -44,7 +51,10 @@ issues/
 - `I-009` · [В Host remark для CDN подставляется префикс edge-домена (`edge-yandex`) вместо метки узла (`ru1` / `ru2`)](cdn-host-remark-uses-edge-prefix/README.md) · Решено
 - `I-010` · [Нужен заданный порядок конфигов подписки в клиентском приложении](subscription-config-order/README.md) · Решено
 - `I-011` · [При установке выключать Dry Mode по умолчанию и предлагать email для ACME по домену](installer-defaults/README.md) · Решено
+- `I-012` · [Прерывистое зависание загрузок XHTTP через Yandex Cloud CDN и Selectel](xhttp-cdn-download-stall/README.md) · Открыто
 - `I-013` · [Проверить, фильтрует ли ТСПУ REALITY-отпечаток `chrome` и нужен ли переход на `firefox`](reality-chrome-fingerprint-tspu/README.md) · Закрыто
+- `I-014` · [Тайм-ауты REALITY по IPv6 между transit и exit. Проверка Happy Eyeballs](transit-ipv6-timeouts/README.md) · Открыто
+- `I-015` · [Общий SNI REALITY на всех выходах: отказ DIRECT и ручная синхронизация при смене цели](reality-shared-sni-timeouts/README.md) · Открыто
 
 ## Как добавить проблему
 

@@ -28,6 +28,7 @@ from role_dns_fixture import RoleDNSFixture, query_a
 from setup3ui import ASSETS, cli
 from setup3ui.config import port_plan, read_config, validate_config
 from setup3ui.deploy import install, lifecycle, reconfigure, role_apply, transit
+from setup3ui.deploy.compose import PANEL_IMAGE
 from setup3ui.deploy.managed import ROLE_STATE_FILE, backup_installation, compose
 from setup3ui.deploy.role_apply import SETTING_READ, SETTING_UPDATE, XRAY_READ, XRAY_UPDATE
 from setup3ui.host.docker import docker
@@ -161,7 +162,7 @@ class RuntimeRoleTests(TestCase):
         docker(
             "run", "-d", "--name", name, "--network", "host",
             "--mount", f"type=bind,source={fixture},target=/fixture.json,readonly",
-            "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -config /fixture.json',
             capture=True,
         )
@@ -377,7 +378,7 @@ class RuntimeRoleTests(TestCase):
                 "run", "-d", "--name", name, "--network", network, "--network-alias", hostname,
                 "--mount", f"type=bind,source={self.directory / 'db'},target=/etc/x-ui",
                 "--mount", f"type=bind,source={self.directory / 'certs'},target=/certs,readonly",
-                "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{hostname}/fullchain.pem", "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+                "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{hostname}/fullchain.pem", PANEL_IMAGE, capture=True,
             )
             self.addCleanup(docker, "rm", "-f", name, capture=True)
             address = docker(
@@ -609,6 +610,7 @@ class RuntimeRoleTests(TestCase):
         original_call = PanelAPI.call
         requests: list[str] = []
         reported: dict[str, object] = {}
+        saved_update: dict[str, str] = {}
 
         def persisted_without_relaunch(self_api, endpoint, body=None, **flags):
             # Both stored files are current, but the old process still serves the API.
@@ -618,6 +620,8 @@ class RuntimeRoleTests(TestCase):
                         ("xrayTemplateConfig", body["xraySetting"]), ("xrayOutboundTestUrl", body["outboundTestUrl"]),
                     ):
                         db.execute("UPDATE settings SET value = ? WHERE key = ?", (value, key))
+                saved_update["xraySetting"] = body["xraySetting"]
+                saved_update["outboundTestUrl"] = body["outboundTestUrl"]
                 runtime["routing"] = json.loads(body["xraySetting"])["routing"]
                 compose(
                     self.directory, "exec", "-T", "panel", "/bin/sh", "-ec", "cat > /app/bin/config.json",
@@ -625,6 +629,14 @@ class RuntimeRoleTests(TestCase):
                 )
                 requests.append(endpoint)
                 return None
+            if endpoint == role_apply.XRAY_READ and saved_update:
+                response = original_call(self_api, endpoint, body, **flags)
+                if self.database().get("xrayTemplateConfig") == saved_update["xraySetting"]:
+                    data = json.loads(response) if isinstance(response, str) else dict(response)
+                    data["xraySetting"] = json.loads(saved_update["xraySetting"])
+                    data["outboundTestUrl"] = saved_update["outboundTestUrl"]
+                    return json.dumps(data) if isinstance(response, str) else data
+                return response
             if endpoint == role_apply.XRAY_RESTART:
                 requests.append(endpoint)
                 reported["saved"] = self.database()["xrayTemplateConfig"]
@@ -742,8 +754,8 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(service["email"], config["exit_client"]["name"])
         self.assertEqual(sorted(service["inboundIds"]), inbound_ids)
         outbound = json.loads(path.read_bytes())
-        server, = outbound["settings"]["vnext"]
-        self.assertEqual(server["users"][0]["id"], service["uuid"])
+        server = outbound["settings"]
+        self.assertEqual(server["id"], service["uuid"])
         self.assertEqual(server["port"], config["reality_port"])
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         original = path.read_bytes()
@@ -767,15 +779,15 @@ class RuntimeRoleTests(TestCase):
         self.assertEqual(len(clients["fixture-cli"]["inboundIds"]), 1)
         exported = json.loads(cli_export.read_bytes())
         self.assertEqual(exported["streamSettings"]["network"], "xhttp")
-        endpoint = exported["settings"]["vnext"][0]
+        endpoint = exported["settings"]
         self.assertEqual(endpoint["port"], config["direct_xhttp_port"])
-        self.assertEqual(endpoint["users"][0]["id"], clients["fixture-cli"]["uuid"])
+        self.assertEqual(endpoint["id"], clients["fixture-cli"]["uuid"])
 
         lifecycle.reset(self.directory, config, AUTH, interactive=False)
         rebuilt, = self.api(config).call("panel/api/clients/list")
         self.assertNotEqual(rebuilt["uuid"], service["uuid"])
         outbound = json.loads(path.read_bytes())
-        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["id"], rebuilt["uuid"])
+        self.assertEqual(outbound["settings"]["id"], rebuilt["uuid"])
 
     def test_transit_client_traffic_stays_blocked_after_ordinary_restart(self) -> None:
         _, exit_tag, port, overrides = self.make_transit_job()
@@ -812,9 +824,9 @@ class RuntimeRoleTests(TestCase):
             "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks"}],
             "outbounds": [{
                 "protocol": "vless",
-                "settings": {"vnext": [{
-                    "address": "127.0.0.1", "port": config["reality_port"], "users": [{"id": client_id, "encryption": "none"}],
-                }]},
+                "settings": {
+                    "address": "127.0.0.1", "port": config["reality_port"], "id": client_id, "encryption": "none",
+                },
                 "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {
                     "fingerprint": "chrome", "serverName": PANEL,
                     "password": reality_settings["settings"]["publicKey"], "shortId": reality_settings["shortIds"][0],
@@ -825,7 +837,7 @@ class RuntimeRoleTests(TestCase):
         docker(
             "run", "-d", "--name", client, "--network", "host",
             "--mount", f"type=bind,source={client_config},target=/client.json,readonly",
-            "--entrypoint", "/bin/sh", "ghcr.io/mhsanaei/3x-ui:latest", "-ec",
+            "--entrypoint", "/bin/sh", PANEL_IMAGE, "-ec",
             'set -- /app/bin/xray-linux-*; exec "$1" run -config /client.json', capture=True,
         )
         self.addCleanup(docker, "rm", "-f", client, capture=True)
@@ -1028,7 +1040,7 @@ class RuntimeRoleTests(TestCase):
                 "--mount", f"type=bind,source={node_dir / 'db'},target=/etc/x-ui",
                 "--mount", f"type=bind,source={node_dir / 'certs'},target=/certs,readonly",
                 "-e", "XUI_ENABLE_FAIL2BAN=false", f"-e", f"SSL_CERT_FILE=/certs/live/{hostname}/fullchain.pem",
-                "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+                PANEL_IMAGE, capture=True,
             )
             self.addCleanup(docker, "rm", "-f", cname, capture=True)
             return docker(
@@ -1180,7 +1192,7 @@ class RuntimeRoleTests(TestCase):
             "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
             "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
             "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
-            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+            PANEL_IMAGE, capture=True,
         )
         self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
         exit_ip = docker(
@@ -1297,7 +1309,7 @@ class RuntimeRoleTests(TestCase):
             "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
             "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
             "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
-            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+            PANEL_IMAGE, capture=True,
         )
         self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
         exit_ip = docker(
@@ -1474,7 +1486,7 @@ class RuntimeRoleTests(TestCase):
                 "--mount", f"type=bind,source={node_dir / 'db'},target=/etc/x-ui",
                 "--mount", f"type=bind,source={node_dir / 'certs'},target=/certs,readonly",
                 "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{host}/fullchain.pem",
-                "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+                PANEL_IMAGE, capture=True,
             )
             self.addCleanup(docker, "rm", "-f", cname, capture=True)
             ip = docker(
@@ -1606,7 +1618,7 @@ class RuntimeRoleTests(TestCase):
             "--mount", f"type=bind,source={exit_dir / 'db'},target=/etc/x-ui",
             "--mount", f"type=bind,source={exit_dir / 'certs'},target=/certs,readonly",
             "-e", "XUI_ENABLE_FAIL2BAN=false", "-e", f"SSL_CERT_FILE=/certs/live/{exit_host}/fullchain.pem",
-            "ghcr.io/mhsanaei/3x-ui:latest", capture=True,
+            PANEL_IMAGE, capture=True,
         )
         self.addCleanup(docker, "rm", "-f", exit_cname, capture=True)
         exit_ip = docker(

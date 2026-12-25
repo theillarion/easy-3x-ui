@@ -1,11 +1,91 @@
 """Convert client connection settings to Xray configuration."""
 
 import json
+from collections.abc import Mapping
+from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
 DEFAULT_REALITY_FINGERPRINT = "firefox"
+_NESTED_SERVER_KEYS = {
+    "vless": "vnext",
+    "vmess": "vnext",
+    "trojan": "servers",
+    "shadowsocks": "servers",
+    "socks": "servers",
+    "http": "servers",
+}
+_DEFAULT_MUX_CONCURRENCY = 8
+
+
+def _first_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        return value[0]
+    return None
+
+
+def _whole_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return 0
+
+
+def _translate_mux(mux: Any) -> dict[str, Any] | None:
+    if not isinstance(mux, dict) or mux.get("enabled") is not True:
+        return None
+    multiplex: dict[str, Any] = {}
+    concurrency = _whole_int(mux.get("concurrency"))
+    if concurrency == 0:
+        concurrency = _DEFAULT_MUX_CONCURRENCY
+    if concurrency > 0:
+        multiplex["maxInnerConns"] = concurrency
+    xudp = _whole_int(mux.get("xudpConcurrency"))
+    if xudp > 0:
+        multiplex["xudpMaxInnerConns"] = xudp
+    if not multiplex:
+        return None
+    udp443 = mux.get("xudpProxyUDP443")
+    if isinstance(udp443, str) and udp443:
+        multiplex["xudpProxyUDP443"] = udp443
+    return multiplex
+
+
+def normalize_outbound(outbound: Mapping[str, Any]) -> dict[str, Any]:
+    """Rewrite legacy nested server lists and mux into the Xray 26.12.22 flat shape."""
+    updated = deepcopy(dict(outbound))
+    protocol = str(updated.get("protocol") or "").lower()
+    settings = updated.get("settings")
+    nested_key = _NESTED_SERVER_KEYS.get(protocol)
+    if nested_key is not None and isinstance(settings, dict):
+        for key in [k for k in settings if k.lower() == nested_key]:
+            nested_value = settings.pop(key)
+            existing_address = settings.get("address")
+            if not (isinstance(existing_address, str) and existing_address):
+                server = _first_object(nested_value)
+                if server is not None:
+                    for server_key, server_value in server.items():
+                        if server_key.lower() == "users":
+                            user = _first_object(server_value)
+                            if user is not None:
+                                settings.update(user)
+                        else:
+                            settings[server_key] = server_value
+    for key in [k for k in updated if k.lower() == "mux"]:
+        mux_value = updated.pop(key)
+        if (
+            isinstance(settings, dict)
+            and settings.get("multiplex") is None
+            and protocol in {"vless", "vmess"}
+        ):
+            multiplex = _translate_mux(mux_value)
+            if multiplex is not None:
+                settings["multiplex"] = multiplex
+    return updated
 
 
 def vless_outbound(link: str) -> dict[str, Any]:
@@ -55,11 +135,16 @@ def vless_outbound(link: str) -> dict[str, Any]:
             "serviceName": query.get("serviceName", ""),
             "multiMode": query.get("mode") == "multi",
         }
-    client = {"id": unquote(uri.username), "encryption": query.get("encryption", "none")}
+    settings: dict[str, Any] = {
+        "address": uri.hostname,
+        "port": port,
+        "id": unquote(uri.username),
+        "encryption": query.get("encryption", "none"),
+    }
     if query.get("flow"):
-        client["flow"] = query["flow"]
+        settings["flow"] = query["flow"]
     return {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": uri.hostname, "port": port, "users": [client]}]},
+        "settings": settings,
         "streamSettings": stream,
     }

@@ -338,7 +338,7 @@ class PinnedExitsUnitTests(TestCase):
         shutil.copytree(ASSETS / "roles", install_dir / "roles")
         shutil.copytree(ASSETS / "presets", install_dir / "presets")
         (install_dir / "compose.yml").write_text(
-            yaml.safe_dump({"services": {"panel": {"image": "ghcr.io/mhsanaei/3x-ui:latest"}}}),
+            yaml.safe_dump({"services": {"panel": {"image": "ghcr.io/mhsanaei/3x-ui:v3.13.0"}}}),
             encoding="utf-8",
         )
         old_cfg = validate_config({
@@ -686,6 +686,7 @@ class PinnedExitsUnitTests(TestCase):
         self.assertIsNone(extract_outbound_address({}))
         self.assertIsNone(extract_outbound_address({"settings": {"vnext": []}}))
         self.assertEqual(extract_outbound_address({"settings": {"vnext": [{"address": " en1.example.org "}]}}), "en1.example.org")
+        self.assertEqual(extract_outbound_address({"settings": {"address": " en2.example.org "}}), "en2.example.org")
 
         for bad in (
             "not-a-list",
