@@ -1,6 +1,6 @@
 # VK Cloud CDN
 
-Профиль `vk` указан в [Unreleased](../../CHANGELOG.md#unreleased). Подготовь домен origin `node.msk.example.com` и публичный домен `edge-vk.msk.example.com`. [Общие требования](README.md#что-подготовить)
+Подготовь домен origin `node.msk.example.com` и публичный домен `edge-vk.msk.example.com`. [Общие требования](README.md#что-подготовить)
 
 ## В кабинете VK Cloud
 
